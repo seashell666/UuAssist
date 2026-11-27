@@ -25,6 +25,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.beike.uuassist.BindStore
+import com.beike.uuassist.Binding
 import com.beike.uuassist.R
 import com.beike.uuassist.widget.UuAssistWidget
 import java.util.concurrent.Executors
@@ -87,6 +88,8 @@ class ProbeService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "uu-resolve").apply { isDaemon = true } }
+    /** 多台电脑的 TCP 探测并行跑，别让第二台等第一台的超时 */
+    private val probePool = Executors.newFixedThreadPool(4) { r -> Thread(r, "uu-probe").apply { isDaemon = true } }
     private var screenOn = true
     private var receiversRegistered = false
 
@@ -232,21 +235,34 @@ class ProbeService : Service() {
         if (changed.isNotEmpty()) UuAssistWidget.refreshAll(this)
     }
 
-    /** 逐台探测；连不上时顺手重新找 IP（限频），IP 被换了也能自己找回 */
+    /**
+     * 多台电脑并行探测（TCP 3389 一把连，最坏 2 秒），连不上的再逐个重新找 IP。
+     * 找 IP 要扫网段，串行做，避免几台电脑同时扫把路由器打满。
+     */
     private fun probeAll(ctx: Context, phoneIp: String, changed: MutableSet<Int>) {
         val bindings = BindStore.allBindings(ctx)
-        for ((id, b) in bindings) {
+        if (bindings.isEmpty()) return
+        val futures = bindings.map { (id, b) ->
             val host = b.host
-            val ok = host.isNotBlank() && LanProbe.probe(host)
+            val f = probePool.submit<Pair<Int, Boolean>> {
+                Pair(id, host.isNotBlank() && LanProbe.probe(host))
+            }
+            Triple(id, b, f)
+        }
+        val misses = ArrayList<Pair<Int, Binding>>()
+        for ((id, b, f) in futures) {
+            val ok = runCatching { f.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()?.second ?: false
             if (ok) {
                 changed += BindStore.applyLan(ctx, id, true)
-                continue
+            } else {
+                misses.add(id to b)
             }
+        }
+        for ((id, b) in misses) {
             // 连不上：先按已知线索重新找 IP，找到且能连上 → 开机；否则记一次失败
-            val resolved = HostResolver.resolve(ctx, id, phoneIp, allowScan = true, exclude = host)
+            val resolved = HostResolver.resolve(ctx, id, phoneIp, allowScan = true, exclude = b.host)
             changed += BindStore.applyLan(ctx, id, resolved != null)
         }
-        // 没绑定 IP 的组件（刚绑定）到这里也会被 resolve 补上
     }
 
     private fun isWifi(network: Network): Boolean {

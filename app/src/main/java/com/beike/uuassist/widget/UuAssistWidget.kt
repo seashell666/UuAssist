@@ -19,7 +19,9 @@ import com.beike.uuassist.probe.ProbeService
  * 1×1 桌面助手组件。每个实例绑定一台受控电脑：
  * - 开机：黄色底、满圈、白色对勾，名称白色
  * - 关机：深色底、空圈、灰色叉号，名称灰色
- * - 还不知道（刚绑定、还没找到电脑 IP）：深色底、空圈、问号；点一下去填 IP
+ * - 进行中（正在关机 / 重启 / 唤醒）：深色底、空圈、"…"
+ * - 还没绑定电脑：深色底、空圈、"＋"、文字「点我绑定」，点一下选电脑
+ * - 已绑定但还没确认状态（通常是还没找到 IP）：问号；点一下去填 IP
  * - 手机不在局域网里：保留最后一次知道的状态，颜色变暗提示「这是旧状态」
  *
  * 状态由探测服务（局域网 TCP 探测）和 UU 远程列表页回写共同维护，组件自己只负责画。
@@ -49,9 +51,7 @@ class UuAssistWidget : AppWidgetProvider() {
          * 覆盖安装后 launcher 常把组件 id 换掉（118 → 168），旧记录就成了孤儿，
          * 桌面上那个组件会变成"未绑定"的空壳，看起来像"组件没了"。
          * 这里兜住：孤儿只有一条、且恰好有一个没绑定的新组件时，直接把绑定接过去。
-         * 多台电脑（多个孤儿）不自动猜，避免接错，留给用户长按重新绑。
-         *
-         * 组件 onUpdate 和探测服务启动时都会调一次，谁先醒谁修。
+         * 多台电脑（多个孤儿）不自动猜，避免接错，留给用户自己点方块选。
          */
         fun adoptOrphans(context: Context) {
             val manager = AppWidgetManager.getInstance(context) ?: return
@@ -80,32 +80,43 @@ class UuAssistWidget : AppWidgetProvider() {
     ) {
         adoptOrphans(context)
         ids.forEach { render(context, manager, it) }
-        // 组件被放到桌面/刷新时顺手确保探测服务在跑（刚绑定的新组件就从这里启动）
+        // 组件被放到桌面/刷新时顺手确保探测服务在跑（已绑定才跑）
         ProbeService.ensureStarted(context)
     }
 
     private fun render(context: Context, manager: AppWidgetManager, id: Int) {
         val binding = BindStore.getBinding(context, id)
-            ?: BindStore.takePending(context)?.also { BindStore.putBinding(context, id, it) }
         manager.updateAppWidget(id, buildTile(context, binding, id))
     }
 
     fun buildTile(context: Context, binding: Binding?, widgetId: Int): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.widget_tile)
         val size = RingBitmap.defaultSize(context)
+        val now = System.currentTimeMillis()
+        val busy = binding != null && binding.busy.isNotBlank() &&
+            now - binding.busyAt < Binding.BUSY_TIMEOUT_MS
 
         when {
             binding == null -> {
-                // 还没绑定设备的占位：深色空叉
+                // 还没绑定电脑的占位：深色空圈 + 加号 + 点我绑定
                 views.setInt(R.id.tile_root, "setBackgroundResource", R.drawable.bg_off)
                 views.setImageViewBitmap(R.id.widget_ring, RingBitmap.draw(size, 0f, OFF_FG, RING_OFF))
-                views.setTextViewText(R.id.widget_glyph, "✕")
+                views.setTextViewText(R.id.widget_glyph, "＋")
                 views.setTextColor(R.id.widget_glyph, OFF_FG)
                 views.setTextViewText(R.id.widget_lbl, context.getString(R.string.widget_unbound))
                 views.setTextColor(R.id.widget_lbl, OFF_FG)
             }
+            busy -> {
+                // 正在关机 / 重启 / 唤醒：三个点，等探测确认后再定
+                views.setInt(R.id.tile_root, "setBackgroundResource", R.drawable.bg_off)
+                views.setImageViewBitmap(R.id.widget_ring, RingBitmap.draw(size, 0f, OFF_FG, RING_OFF))
+                views.setTextViewText(R.id.widget_glyph, "…")
+                views.setTextColor(R.id.widget_glyph, 0xB0FFFFFF.toInt())
+                views.setTextViewText(R.id.widget_lbl, binding.label)
+                views.setTextColor(R.id.widget_lbl, 0xB0FFFFFF.toInt())
+            }
             binding.state == Binding.STATE_UNKNOWN -> {
-                // 还不知道开没开机（通常是还没找到电脑 IP）：问号
+                // 已绑定但还没确认状态（通常是还没找到电脑 IP）：问号
                 views.setInt(R.id.tile_root, "setBackgroundResource", R.drawable.bg_off)
                 views.setImageViewBitmap(R.id.widget_ring, RingBitmap.draw(size, 0f, OFF_FG, RING_OFF))
                 views.setTextViewText(R.id.widget_glyph, "?")
@@ -138,32 +149,47 @@ class UuAssistWidget : AppWidgetProvider() {
         }
 
         // 点组件：
-        // - 还不知道开没开机（没找到 IP）→ 打开本模块的编辑窗填 IP
-        // - 其它情况 → 弹出「这台电脑能干什么」菜单：进入桌面 / 关机 / 重启 / 网络唤醒。
-        //   关机重启靠电脑上的小服务（电脑端/server.ps1，端口 8765），
-        //   唤醒是手机直接发 WOL 魔术包。比原来"只跳 UU 首页、再点更多"少好几步。
-        val needsIp = binding != null && binding.state == Binding.STATE_UNKNOWN && binding.host.isBlank()
-        val pi = if (needsIp) {
-            val edit = Intent(context, BindConfigActivity::class.java).apply {
-                putExtra(BindStore.EXTRA_TOKEN, BindStore.TOKEN)
-                putExtra(BindStore.EXTRA_WIDGET_ID, widgetId)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_HISTORY)
+        // - 还没绑定 → 打开"选一台电脑"（不弹菜单，不干等）
+        // - 已绑定但没找到 IP → 打开登记窗填 IP
+        // - 其它 → 弹出「这台电脑能干什么」菜单：开机 / 关机 / 重启 / 去 UU 里控制
+        val pi = when {
+            binding == null -> {
+                val choose = Intent(context, BindConfigActivity::class.java).apply {
+                    putExtra(BindStore.EXTRA_TOKEN, BindStore.TOKEN)
+                    putExtra(BindStore.EXTRA_WIDGET_ID, widgetId)
+                    putExtra(BindStore.EXTRA_MODE, BindStore.MODE_CHOOSE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_HISTORY)
+                }
+                PendingIntent.getActivity(
+                    context, widgetId.hashCode() + 20, choose,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
             }
-            PendingIntent.getActivity(
-                context, widgetId.hashCode() + 1, edit,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-        } else {
-            val menu = Intent(context, PowerMenuActivity::class.java).apply {
-                putExtra(PowerMenuActivity.EXTRA_WIDGET_ID, widgetId)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_HISTORY)
+            binding.state == Binding.STATE_UNKNOWN && binding.host.isBlank() -> {
+                val reg = Intent(context, BindConfigActivity::class.java).apply {
+                    putExtra(BindStore.EXTRA_TOKEN, BindStore.TOKEN)
+                    putExtra(BindStore.EXTRA_WIDGET_ID, widgetId)
+                    putExtra(BindStore.EXTRA_MODE, BindStore.MODE_REGISTER)
+                    putExtra(BindStore.EXTRA_DEVICE_NAME, binding.deviceName)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_HISTORY)
+                }
+                PendingIntent.getActivity(
+                    context, widgetId.hashCode() + 30, reg,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
             }
-            PendingIntent.getActivity(
-                context, widgetId.hashCode(), menu,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
+            else -> {
+                val menu = Intent(context, PowerMenuActivity::class.java).apply {
+                    putExtra(PowerMenuActivity.EXTRA_WIDGET_ID, widgetId)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_HISTORY)
+                }
+                PendingIntent.getActivity(
+                    context, widgetId.hashCode(), menu,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            }
         }
-        if (pi != null) views.setOnClickPendingIntent(R.id.tile_root, pi)
+        views.setOnClickPendingIntent(R.id.tile_root, pi)
         return views
     }
 

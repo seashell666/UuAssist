@@ -1,10 +1,11 @@
 package com.beike.uuassist
 
 import android.content.Context
+import com.beike.uuassist.probe.LanProbe
 import org.json.JSONObject
 
 /**
- * 一台受控电脑的桌面绑定记录。
+ * 一台受控电脑的桌面绑定记录（一个桌面组件一条）。
  *
  * @param deviceName UU 远程里的原始设备名（匹配用，不改）
  * @param label 组件上显示的自定义名称（用户可改成 107 这种短名）
@@ -16,6 +17,8 @@ import org.json.JSONObject
  * @param lanOnline / lanAt 局域网探测最近一次结果和时间
  * @param failStreak 局域网探测连续失败次数（连失败两次才敢判关机，防 Wi-Fi 抖一下误报）
  * @param lastResolveAt 上一次自动找 IP 的时间（限频用）
+ * @param busy 正在执行的电源动作："off" / "reboot" / "wake"；空表示没有进行中的动作
+ * @param busyAt 动作下发时间，用于超时和"进行中"渲染
  */
 data class Binding(
     val deviceName: String,
@@ -29,7 +32,9 @@ data class Binding(
     var lanOnline: Boolean = false,
     var lanAt: Long = 0L,
     var failStreak: Int = 0,
-    var lastResolveAt: Long = 0L
+    var lastResolveAt: Long = 0L,
+    var busy: String = "",
+    var busyAt: Long = 0L
 ) {
     /** 兼容旧字段：0.2.0 只有 online 布尔值 */
     var online: Boolean
@@ -40,15 +45,39 @@ data class Binding(
         const val STATE_ON = "on"
         const val STATE_OFF = "off"
         const val STATE_UNKNOWN = "unknown"
+
+        const val BUSY_OFF = "off"
+        const val BUSY_REBOOT = "reboot"
+        const val BUSY_WAKE = "wake"
+
+        /** 超过这个时间还没结果，就不再画"…"，回到真实状态 */
+        const val BUSY_TIMEOUT_MS = 150_000L
+        /** 关机/重启后至少等这么久才允许用"探测到在线"推翻进行中（避开那 5 秒缓冲） */
+        const val BUSY_MIN_SETTLE_MS = 15_000L
     }
 }
 
 /**
+ * 一台电脑的档案（不跟桌面组件绑定，桌面可以有 0 个或多个组件管它）。
+ *
+ * @param deviceName UU 远程里的原始设备名（主键）
+ * @param label 显示名（107 / 106 这种短名）
+ * @param host 局域网 IP
+ * @param certCn 3389 证书主机名（IP 变了靠它找回）
+ */
+data class Profile(
+    val deviceName: String,
+    var label: String,
+    var host: String = "",
+    var certCn: String = ""
+)
+
+/**
  * 本地持久化：SharedPreferences 里存一份 JSON。
  *
+ * - profiles:   deviceName → Profile，用户登记过的电脑档案
  * - bindings:   widgetId → Binding，桌面每个组件一条
- * - pending:    长按卡片确认后、组件还没被桌面分配 id 之前的临时绑定
- * - deviceInfo: UU 远程本地缓存里的设备信息（deviceName → ip/deviceId/mac），找 IP 用
+ * - deviceInfo: UU 远程本地缓存里的设备信息（deviceName → ip/deviceId/mac），找 IP / 列名单用
  * - lanHosts:   局域网扫描结果（ip → 3389 证书主机名），IP 变了之后重新找回电脑用
  *
  * 组件进程长期驻留，所有读写都走这里，不依赖 App 页面存活。
@@ -57,7 +86,7 @@ object BindStore {
 
     private const val FILE = "uu_assist_prefs"
     private const val KEY_BINDINGS = "bindings"
-    private const val KEY_PENDING = "pending"
+    private const val KEY_PROFILES = "profiles"
     private const val KEY_DEVICE_INFO = "device_info"
     private const val KEY_LAN_HOSTS = "lan_hosts"
 
@@ -70,6 +99,13 @@ object BindStore {
     const val EXTRA_HOST = "host"
     const val EXTRA_DEVICE_ID = "device_id"
     const val EXTRA_MAC = "mac"
+    const val EXTRA_MODE = "mode"
+    const val EXTRA_CANDIDATES = "candidates"
+    const val EXTRA_X = "hit_x"
+    const val EXTRA_Y = "hit_y"
+
+    const val MODE_REGISTER = "register"
+    const val MODE_CHOOSE = "choose"
 
     /** UU 说在线/离线的「保鲜期」：只有 UU 列表页正在前台时它的状态才算数 */
     const val UU_FRESH_MS = 30_000L
@@ -106,7 +142,9 @@ object BindStore {
             lanOnline = o.optBoolean("lanOnline", false),
             lanAt = o.optLong("lanAt", 0L),
             failStreak = o.optInt("failStreak", 0),
-            lastResolveAt = o.optLong("lastResolveAt", 0L)
+            lastResolveAt = o.optLong("lastResolveAt", 0L),
+            busy = o.optString("busy", ""),
+            busyAt = o.optLong("busyAt", 0L)
         )
     }
 
@@ -123,6 +161,8 @@ object BindStore {
         put("lanAt", b.lanAt)
         put("failStreak", b.failStreak)
         put("lastResolveAt", b.lastResolveAt)
+        put("busy", b.busy)
+        put("busyAt", b.busyAt)
     }
 
     // ---------- 已落桌的组件绑定 ----------
@@ -175,36 +215,140 @@ object BindStore {
         return b
     }
 
-    // ---------- 待落桌的临时绑定 ----------
+    // ---------- 电脑档案（不跟组件绑定） ----------
+
+    private fun loadProfiles(ctx: Context): JSONObject {
+        val raw = prefs(ctx).getString(KEY_PROFILES, "{}") ?: "{}"
+        return runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+    }
+
+    private fun saveProfiles(ctx: Context, root: JSONObject) {
+        prefs(ctx).edit().putString(KEY_PROFILES, root.toString()).apply()
+    }
 
     @Synchronized
-    fun savePending(ctx: Context, deviceName: String, label: String, host: String = "") {
-        val b = Binding(
+    fun getProfile(ctx: Context, deviceName: String): Profile? {
+        if (deviceName.isBlank()) return null
+        val o = loadProfiles(ctx).optJSONObject(deviceName) ?: return null
+        return Profile(
             deviceName = deviceName,
-            label = label.ifBlank { deviceName },
-            state = Binding.STATE_UNKNOWN,
-            host = host.trim()
+            label = o.optString("label").ifBlank { shortLabel(deviceName) },
+            host = o.optString("host"),
+            certCn = o.optString("certCn")
         )
-        prefs(ctx).edit().putString(KEY_PENDING, toJson(b).toString()).apply()
-    }
-
-    /** 取出临时绑定；取走即清空，避免后面新落桌的组件错配到旧记录 */
-    @Synchronized
-    fun takePending(ctx: Context): Binding? {
-        val raw = prefs(ctx).getString(KEY_PENDING, null) ?: return null
-        prefs(ctx).edit().remove(KEY_PENDING).apply()
-        return runCatching { fromJson(JSONObject(raw)) }.getOrNull()
     }
 
     @Synchronized
-    fun clearPending(ctx: Context) {
-        prefs(ctx).edit().remove(KEY_PENDING).apply()
+    fun allProfiles(ctx: Context): Map<String, Profile> {
+        val root = loadProfiles(ctx)
+        val out = LinkedHashMap<String, Profile>()
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val o = root.optJSONObject(k) ?: continue
+            out[k] = Profile(
+                deviceName = k,
+                label = o.optString("label").ifBlank { shortLabel(k) },
+                host = o.optString("host"),
+                certCn = o.optString("certCn")
+            )
+        }
+        return out
+    }
+
+    /**
+     * 写一台电脑的档案，并把所有绑了这台电脑的组件同步过去（名字变了、IP 变了都跟着走）。
+     * 返回受影响的组件 id，调用方据此刷新。
+     */
+    @Synchronized
+    fun putProfile(ctx: Context, p: Profile): List<Int> {
+        if (p.deviceName.isBlank()) return emptyList()
+        val profilesRoot = loadProfiles(ctx)
+        profilesRoot.put(p.deviceName, JSONObject().apply {
+            put("label", p.label.ifBlank { shortLabel(p.deviceName) })
+            put("host", p.host)
+            put("certCn", p.certCn)
+        })
+        saveProfiles(ctx, profilesRoot)
+
+        val bindingsRoot = loadRoot(ctx)
+        val affected = ArrayList<Int>()
+        val keys = bindingsRoot.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val id = k.toIntOrNull() ?: continue
+            val o = bindingsRoot.optJSONObject(k) ?: continue
+            if (o.optString("deviceName") != p.deviceName) continue
+            val b = fromJson(o)
+            b.label = p.label.ifBlank { p.deviceName }
+            if (p.host.isNotBlank() && b.host != p.host) {
+                b.host = p.host
+                b.certCn = p.certCn
+                b.state = Binding.STATE_UNKNOWN
+                b.stale = false
+                b.failStreak = 0
+                b.lanAt = 0
+                b.lastResolveAt = 0
+            }
+            bindingsRoot.put(k, toJson(b))
+            affected.add(id)
+        }
+        if (affected.isNotEmpty()) saveRoot(ctx, bindingsRoot)
+        return affected
+    }
+
+    /** 把一个桌面组件绑到一台电脑上（从档案复制） */
+    @Synchronized
+    fun bindWidget(ctx: Context, widgetId: Int, p: Profile) {
+        putBinding(
+            ctx, widgetId, Binding(
+                deviceName = p.deviceName,
+                label = p.label.ifBlank { p.deviceName },
+                host = p.host,
+                certCn = p.certCn
+            )
+        )
+    }
+
+    /** 107 / 106 这种短名：设备名末尾有 -数字 就取数字，否则取名字（太长就取后 4 个字符） */
+    fun shortLabel(name: String): String {
+        val t = name.trim()
+        if (t.isEmpty()) return ""
+        val m = Regex("-(\\d{1,3})$").find(t)
+        if (m != null) return m.groupValues[1]
+        return if (t.length <= 6) t else t.takeLast(4)
+    }
+
+    /** 从设备名末尾数字推 IP：TOPAZ-107 + 192.168.0 → 192.168.0.107 */
+    fun deriveHost(name: String, phoneIp: String?): String {
+        val base = LanProbe.subnetBase(phoneIp) ?: return ""
+        val n = Regex("-(\\d{1,3})$").find(name.trim())?.groupValues?.get(1)?.toIntOrNull()
+            ?.takeIf { it in 1..254 } ?: return ""
+        return "$base.$n"
+    }
+
+    /**
+     * 桌面方块点开时能选的电脑名单：
+     * 用户登记过的档案在前，UU 缓存里见过但没登记过的在后（名字自动截短、IP 用名字末尾数字推）。
+     */
+    @Synchronized
+    fun knownComputers(ctx: Context, phoneIp: String?): List<Profile> {
+        val out = ArrayList<Profile>()
+        val explicit = allProfiles(ctx)
+        explicit.values.sortedBy { it.label.lowercase() }.forEach { out.add(it) }
+        for ((name, info) in allDeviceInfo(ctx)) {
+            if (explicit.containsKey(name)) continue
+            val host = info.ip.takeIf { LanProbe.isIpv4(it) && LanProbe.isPrivate(it) }
+                ?: deriveHost(name, phoneIp)
+            out.add(Profile(deviceName = name, label = shortLabel(name), host = host))
+        }
+        return out
     }
 
     // ---------- 状态来源与合成 ----------
 
     /**
-     * 局域网探测结果回写。返回受影响的组件 id（状态或 stale 变了才返回，否则空）。
+     * 局域网探测结果回写。返回受影响的组件 id（状态 / stale / 进行中 变了才返回，否则空）。
      * 开机：一次成功立刻算开；关机：连失败两次才算关（防 Wi-Fi 抖一下误报）。
      */
     @Synchronized
@@ -213,14 +357,29 @@ object BindStore {
         val root = loadRoot(ctx)
         val o = root.optJSONObject(widgetId.toString()) ?: return emptyList()
         val b = fromJson(o)
-        val before = b.state to b.stale
+        val before = Triple(b.state, b.stale, b.busy)
         b.lanOnline = online
         b.lanAt = now
-        b.failStreak = if (online) 0 else b.failStreak + 1
+        if (online) {
+            b.failStreak = 0
+            when (b.busy) {
+                // 唤醒：一探测到在线就结束"…"
+                Binding.BUSY_WAKE -> b.busy = ""
+                // 关机/重启：至少等过那 5 秒缓冲，再允许用"在线"推翻"…"
+                Binding.BUSY_OFF, Binding.BUSY_REBOOT ->
+                    if (now - b.busyAt >= Binding.BUSY_MIN_SETTLE_MS) b.busy = ""
+            }
+        } else {
+            b.failStreak += 1
+            // 关机：确认离线了，"…"可以收掉
+            if (b.busy == Binding.BUSY_OFF && b.failStreak >= 2) b.busy = ""
+        }
+        // 兜底：任何进行中超过 150 秒都没结果，收掉，回到真实状态
+        if (b.busy.isNotBlank() && now - b.busyAt > Binding.BUSY_TIMEOUT_MS) b.busy = ""
         applyEffective(b, now)
         root.put(widgetId.toString(), toJson(b))
         saveRoot(ctx, root)
-        return if ((b.state to b.stale) != before) listOf(widgetId) else emptyList()
+        return if (Triple(b.state, b.stale, b.busy) != before) listOf(widgetId) else emptyList()
     }
 
     /** UU 远程列表页回写（只在它前台时有效），返回受影响的组件 id */
@@ -236,13 +395,15 @@ object BindStore {
             val o = root.optJSONObject(k) ?: continue
             if (o.optString("deviceName") != deviceName) continue
             val b = fromJson(o)
-            val before = b.state to b.stale
+            val before = Triple(b.state, b.stale, b.busy)
             b.uuOnline = online
             b.uuAt = now
+            // 唤醒中 UU 说在线了，也可以收掉"…"
+            if (online && b.busy == Binding.BUSY_WAKE) b.busy = ""
             applyEffective(b, now)
             root.put(k, toJson(b))
             dirty = true
-            if ((b.state to b.stale) != before) (k.toIntOrNull() ?: continue).let { affected.add(it) }
+            if (Triple(b.state, b.stale, b.busy) != before) (k.toIntOrNull() ?: continue).let { affected.add(it) }
         }
         if (dirty) saveRoot(ctx, root)
         return affected
@@ -305,7 +466,7 @@ object BindStore {
     fun putDeviceInfo(ctx: Context, name: String, ip: String, deviceId: String, mac: String): Boolean {
         if (name.isBlank()) return false
         val p = prefs(ctx)
-        val root = runCatching { JSONObject(p.getString(KEY_DEVICE_INFO, "{}")) }.getOrDefault(JSONObject())
+        val root = runCatching { JSONObject(p.getString(KEY_DEVICE_INFO, "{}").orEmpty()) }.getOrDefault(JSONObject())
         val o = root.optJSONObject(name) ?: JSONObject()
         val before = o.toString()
         if (ip.isNotBlank()) o.put("ip", ip)
@@ -323,6 +484,22 @@ object BindStore {
         val raw = prefs(ctx).getString(KEY_DEVICE_INFO, "{}") ?: return null
         val o = runCatching { JSONObject(raw).optJSONObject(name) }.getOrNull() ?: return null
         return DeviceInfo(o.optString("ip"), o.optString("deviceId"), o.optString("mac"))
+    }
+
+    @Synchronized
+    fun allDeviceInfo(ctx: Context): Map<String, DeviceInfo> {
+        val raw = prefs(ctx).getString(KEY_DEVICE_INFO, "{}") ?: return emptyMap()
+        val out = LinkedHashMap<String, DeviceInfo>()
+        runCatching {
+            val root = JSONObject(raw)
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val o = root.optJSONObject(k) ?: continue
+                out[k] = DeviceInfo(o.optString("ip"), o.optString("deviceId"), o.optString("mac"))
+            }
+        }
+        return out
     }
 
     @Synchronized

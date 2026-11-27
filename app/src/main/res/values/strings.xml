@@ -2,17 +2,20 @@
 <resources>
     <string name="app_name">UU远程助手</string>
     <string name="widget_label">UU远程 · 组件</string>
-    <string name="widget_unbound">未绑定</string>
-    <string name="widget_desc">绑定一台受控电脑：开机黄圈对勾，关机灰圈叉号，局域网实时同步，点组件拉起 UU 远程</string>
-    <string name="bind_title">绑定桌面助手</string>
-    <string name="bind_edit_title">编辑桌面助手</string>
-    <string name="bind_name_hint">组件名称（如 107）</string>
-    <string name="bind_ip_hint">电脑的局域网 IP（可留空）</string>
-    <string name="bind_ip_tip">留空会自动识别：名字末尾数字当 IP 末段（TOPAZ-107 → .107），或从 UU 远程缓存/局域网扫描里找。</string>
+    <string name="widget_unbound">点我绑定</string>
+    <string name="widget_desc">一个方块管一台电脑：没绑定先点它选电脑；开机黄圈对勾，关机灰圈叉号，进行中显示省略号</string>
+    <string name="bind_title">登记这台电脑</string>
+    <string name="bind_edit_title">编辑这台电脑</string>
+    <string name="bind_name_hint">组件上显示的名字（如 107）</string>
+    <string name="bind_ip_hint">局域网 IP（可留空自动识别）</string>
+    <string name="bind_ip_tip">IP 留空会自动认：名字末尾数字当 IP（TOPAZ-107 → .107），或用 UU 缓存里的地址。</string>
     <string name="bind_cancel">取消</string>
-    <string name="bind_confirm">绑定并添加组件</string>
+    <string name="bind_confirm">保存</string>
     <string name="bind_save">保存</string>
+    <string name="choose_title">这个方块控制哪台电脑？</string>
+    <string name="choose_empty">UU 里还没见过电脑，先手动填一台</string>
     <string name="probe_channel">电脑状态探测</string>
     <string name="probe_notif_title">UU远程助手</string>
     <string name="probe_notif_text">正在局域网内监测电脑开关机（仅亮屏时每 5 秒探测一次）</string>
+    <string name="a11y_desc">只读取 UU 远程的设备列表，用来在长按时按手指落点认出你按的是哪台电脑。不读取其他应用，不上传任何内容。</string>
 </resources>

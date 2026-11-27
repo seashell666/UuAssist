@@ -42,14 +42,26 @@
             android:launchMode="singleInstance"
             android:noHistory="true" />
 
-        <!-- 点组件弹出的电源菜单：进入桌面 / 关机 / 重启 / 网络唤醒 -->
+        <!-- 点组件弹出的电源菜单：进入桌面 / 关机 / 重启 / 网络唤醒；0.3.5 起底部卡片式，取消条要停留 5 秒，所以不能 noHistory -->
         <activity
             android:name=".PowerMenuActivity"
             android:exported="false"
             android:theme="@style/Theme.UuAssist.Transparent"
             android:excludeFromRecents="true"
-            android:launchMode="singleInstance"
-            android:noHistory="true" />
+            android:launchMode="singleInstance" />
+
+        <!-- 只读 UU 窗口的无障碍服务：长按时按手指落点认卡片；不开启则退回候选列表 -->
+        <service
+            android:name=".UuA11yService"
+            android:exported="false"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/uu_a11y_config" />
+        </service>
 
         <!-- 模块钩子跨进程回写：在线状态、设备信息 -->
         <receiver

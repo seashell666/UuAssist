@@ -1,17 +1,21 @@
 package com.beike.uuassist.xposed
 
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
 import com.beike.uuassist.BindStore
+import com.beike.uuassist.BridgeReceiver
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -102,6 +106,21 @@ class UuAssistXposed : IXposedHookLoadPackage {
                 )
             }.onFailure { log("hook fail ${cls.simpleName}: ${it.message}") }
         }
+
+        // Compose 只有在「无障碍已开启」时才会把语义树暴露成 AccessibilityNodeInfo。
+        // UU 进程里强制 isEnabled=true，长按才能按落点拿到每张卡片的屏幕矩形；
+        // 不改系统设置，只影响 UU 这一个进程，退出即恢复。
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                android.view.accessibility.AccessibilityManager::class.java,
+                "isEnabled",
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        param.result = true
+                    }
+                }
+            )
+        }.onFailure { log("hook a11y fail: ${it.message}") }
 
         // 在线状态扫描：主页面在前台时开扫，离开就停
         runCatching {
@@ -199,28 +218,343 @@ class UuAssistXposed : IXposedHookLoadPackage {
         log("CANDATES: ${candidates.joinToString(" | ")}")
 
         val deviceTokens = candidates.filter { isDeviceToken(it) }
-        // 设备名优先用「在线/离线分区」里解析出来的真名（最可靠）；
-        // 不在设备列表页（比如「更多工具」里）时，只有长得像设备名（TOPAZ-107 这种）才认，
-        // 纯中文按钮（文件传输/观看模式/重启）不弹绑定窗。
-        val name = textUnder(root, x, y)?.takeIf { it in states || hasDeviceNameShape(it) }
-            ?: states.keys.firstOrNull()
-            ?: deviceTokens.firstOrNull { hasDeviceNameShape(it) }
         log("activity=${activity.javaClass.name} rootKids=${(root as? ViewGroup)?.childCount ?: -1}")
         dumpTree(root, x, y)
-        if (states.isEmpty() && name == null) {
-            log("long-press on non-device area, ignored at ${x.toInt()},${y.toInt()}")
+
+        // 只在「设备列表页」（能解析出在线/离线设备）才响应长按，
+        // 避免在设备详情页、更多工具页上误触。
+        if (states.isEmpty()) {
+            log("long-press: no device list on screen, ignored at ${x.toInt()},${y.toInt()}")
             return
         }
-        log("long-press card: ${name ?: "未识别设备"} tokens=${deviceTokens.joinToString(",")} at ${x.toInt()},${y.toInt()}")
+
+        // 按手指落点认卡片：坐标发给助手进程里的无障碍服务，它去读 UU 无障碍节点树，
+        // 返回落点所在的电脑名；认不出就带候选列表让用户点，绝不默认抓第一台。
+        log("long-press at ${x.toInt()},${y.toInt()}: states=${states.keys.joinToString(",")}")
+        val hitIntent = Intent(BridgeReceiver.ACTION_HIT_TEST).apply {
+            setClassName(SELF_PKG, BRIDGE_RECEIVER)
+            putExtra(BindStore.EXTRA_X, x.toInt())
+            putExtra(BindStore.EXTRA_Y, y.toInt())
+            putExtra(BindStore.EXTRA_CANDIDATES, states.keys.toTypedArray())
+            addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES or Intent.FLAG_RECEIVER_FOREGROUND)
+        }
+        val resultReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, result: Intent?) {
+                // 有序广播的结果不在 intent 里，要从 result extras 取
+                val extra = getResultExtras(true)?.getString(BindStore.EXTRA_DEVICE_NAME)
+                    ?: result?.getStringExtra(BindStore.EXTRA_DEVICE_NAME)
+                val name = extra.orEmpty().takeIf { it in states }
+                log("hit result: ${name ?: "-"}")
+                startBind(activity, name, states)
+            }
+        }
+        runCatching {
+            activity.sendOrderedBroadcast(
+                hitIntent, null, resultReceiver,
+                Handler(Looper.getMainLooper()), Activity.RESULT_OK, null, null
+            )
+        }.onFailure {
+            log("hit broadcast err: ${it.message}")
+            startBind(activity, null, states)
+        }
+    }
+
+    private fun startBind(activity: Activity, name: String?, states: Map<String, Boolean>) {
         val intent = Intent().apply {
             setClassName(SELF_PKG, BIND_ACTIVITY)
-            putExtra(BindStore.EXTRA_DEVICE_NAME, name)
+            putExtra(BindStore.EXTRA_MODE, BindStore.MODE_REGISTER)
+            if (name != null) {
+                putExtra(BindStore.EXTRA_DEVICE_NAME, name)
+            } else {
+                // 认不出落点：把候选交给登记窗，先让用户点一台
+                putExtra(BindStore.EXTRA_CANDIDATES, states.keys.toTypedArray())
+            }
             putExtra(BindStore.EXTRA_ONLINE, states[name] ?: true)
             putExtra(BindStore.EXTRA_TOKEN, BindStore.TOKEN)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching { activity.startActivity(intent) }
             .onFailure { log("start bind activity err: ${it.message}") }
+    }
+
+    /**
+     * 按手指落点找设备卡片：用 AndroidComposeView 的无障碍节点树（每个节点带文字和屏幕矩形）。
+     * 先找包含落点的节点；没有就找同一行里纵向最近、横向覆盖的那个。
+     * 返回 null 表示认不出来（调用方会弹「你按的是哪台」）。
+     */
+    private fun deviceAt(activity: Activity, x: Float, y: Float): String? {
+        val root = activity.window?.decorView ?: return null
+        val cv = findComposeView(root) ?: return null
+        val cands = ArrayList<Pair<String, Rect>>()
+
+        // 首选 AccessibilityNodeInfo（真实的屏幕矩形，最准）；
+        // 取不到再退回 Compose 语义树（老版本/无障碍没开时兜底）。
+        val a11y = runCatching { a11yTexts(cv) }.getOrElse {
+            log("A11Y walk err: ${it.message}")
+            emptyList()
+        }
+        for ((t, r) in a11y) {
+            val n = extractDeviceName(t) ?: continue
+            cands.add(n to r)
+        }
+        if (cands.isEmpty()) {
+            val sem = runCatching { semanticTextsWithBounds(cv) }.getOrElse {
+                log("SEM bounds err: ${it.message}")
+                emptyList()
+            }
+            for ((texts, r) in sem) {
+                for (t in texts) {
+                    val n = extractDeviceName(t) ?: continue
+                    cands.add(n to r)
+                }
+            }
+        }
+        log("hit nodes a11y=${a11y.size} cands=" +
+            cands.joinToString(" | ") { "${it.first}@[${it.second.left},${it.second.top}][${it.second.right},${it.second.bottom}]" })
+        if (cands.isEmpty()) return null
+
+        val px = x.toInt()
+        val py = y.toInt()
+        val hits = cands.filter { it.second.contains(px, py) }
+            .sortedBy { it.second.width().toLong() * it.second.height().toLong() }
+        if (hits.isNotEmpty()) return hits.first().first
+
+        val limit = activity.resources.displayMetrics.heightPixels / 8
+        val hMargin = activity.resources.displayMetrics.widthPixels / 5
+        val near = cands.filter {
+            val cy = (it.second.top + it.second.bottom) / 2
+            Math.abs(cy - py) <= limit &&
+                px >= it.second.left - hMargin && px <= it.second.right + hMargin
+        }.minByOrNull { Math.abs((it.second.top + it.second.bottom) / 2 - py) }
+        return near?.first
+    }
+
+    /**
+     * 直接读 Compose 语义树里每个节点的文字和屏幕坐标。
+     * AndroidComposeView.createAccessibilityNodeInfo() 在无障碍服务没开时返回空树，
+     * 但 SemanticsOwner 里的 SemanticsNode 一直有 boundsInRoot / config，用它更可靠。
+     */
+    private fun semanticTextsWithBounds(cv: View): List<Pair<List<String>, Rect>> {
+        val owner = runCatching {
+            cv.javaClass.getMethod("getSemanticsOwner").invoke(cv)
+        }.getOrNull() ?: return emptyList()
+        val rootNode = runCatching { owner.javaClass.getMethod("a").invoke(owner) }.getOrNull()
+            ?: return emptyList()
+        log("SEM shape fields=" + rootNode.javaClass.declaredFields.joinToString(",") { it.name } +
+            " methods=" + rootNode.javaClass.methods.map { it.name }
+                .filter { it.contains("ound", true) || it.contains("osition", true) || it.contains("ize", true) }
+                .joinToString(","))
+        dumpFields(rootNode, "NODE")
+        for (fn in listOf("a", "c", "d", "f")) {
+            runCatching {
+                val f = rootNode.javaClass.getDeclaredField(fn).apply { isAccessible = true }
+                dumpFields(f.get(rootNode), "NODE_$fn")
+            }
+        }
+        runCatching {
+            val ln = rootNode.javaClass.getDeclaredField("c").apply { isAccessible = true }.get(rootNode)
+            val zero = ln.javaClass.methods.filter { it.parameterCount == 0 }
+                .filter {
+                    it.returnType == Rect::class.java ||
+                        it.name.contains("width", true) || it.name.contains("height", true) ||
+                        it.name.contains("position", true) || it.name.contains("coordinate", true) ||
+                        it.name.contains("bound", true)
+                }
+                .joinToString(",") { it.name + ":" + it.returnType.simpleName }
+            log("LAYOUT cls=${ln.javaClass.name} zeroMethods=$zero")
+            val coord = ln.javaClass.methods.firstOrNull { it.parameterCount == 0 && it.name.contains("coordinate", true) }
+                ?.let { runCatching { it.invoke(ln) }.getOrNull() }
+            if (coord != null) {
+                val cm = coord.javaClass.methods.filter { it.parameterCount == 0 }
+                    .filter {
+                        it.returnType == Rect::class.java ||
+                            it.name.contains("position", true) || it.name.contains("size", true) ||
+                            it.name.contains("bound", true)
+                    }
+                    .joinToString(",") { it.name + ":" + it.returnType.simpleName }
+                log("COORD cls=${coord.javaClass.name} zeroMethods=$cm")
+                dumpFields(coord, "COORD")
+            }
+        }
+        val loc = IntArray(2)
+        cv.getLocationOnScreen(loc)
+        val out = ArrayList<Pair<List<String>, Rect>>()
+        val visited = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        var seen = 0
+        var textNodes = 0
+
+        fun num(v: Any?, getter: String): Float? = runCatching {
+            val m = v!!.javaClass.getMethod(getter)
+            (m.invoke(v) as? Number)?.toFloat()
+        }.getOrNull()
+
+        fun unpackOffset(v: Long): Pair<Float, Float> = Pair(
+            java.lang.Float.intBitsToFloat((v ushr 32).toInt()),
+            java.lang.Float.intBitsToFloat(v.toInt())
+        )
+
+        fun unpackSize(v: Long): Pair<Float, Float> = Pair(
+            java.lang.Float.intBitsToFloat((v ushr 32).toInt()),
+            java.lang.Float.intBitsToFloat(v.toInt())
+        )
+
+        var dbgBounds = false
+        fun boundsOf(node: Any): Rect? {
+            // SemanticsNode.c 字段是它对应的 LayoutNode；LayoutNode.y 是布局坐标。
+            // Compose 的 NodeCoordinator 把偏移/尺寸打包成 long：偏移 x/y 各 32 位，
+            // 尺寸 width/height 各 32 位。逐级累加父坐标，得到根坐标系里的位置。
+            val ln = runCatching {
+                node.javaClass.getDeclaredField("c").apply { isAccessible = true }.get(node)
+            }.getOrNull()
+            val coord = runCatching {
+                ln?.javaClass?.getDeclaredField("y")?.apply { isAccessible = true }?.get(ln)
+            }.getOrNull()
+            if (coord == null) return null
+
+            // LayoutCoordinates.l() 是 positionInRoot（packed Offset），C0() 是尺寸。
+            val pos = runCatching { coord.javaClass.getMethod("l").invoke(coord) as Long }.getOrNull()
+            val posSize = runCatching { coord.javaClass.getMethod("C0").invoke(coord) as Long }.getOrNull()
+            if (pos != null && posSize != null) {
+                val (px, py) = unpackOffset(pos)
+                val (w, h) = unpackSize(posSize)
+                if (w > 0 && h > 0) {
+                    return Rect(
+                        loc[0] + px.toInt(), loc[1] + py.toInt(),
+                        loc[0] + px.toInt() + w.toInt(), loc[1] + py.toInt() + h.toInt()
+                    )
+                }
+            }
+
+            fun longField(o: Any?, name: String): Long? = runCatching {
+                o!!.javaClass.getDeclaredField(name).apply { isAccessible = true }.getLong(o)
+            }.getOrNull()
+
+            var c: Any? = coord
+            var x = 0f
+            var y = 0f
+            var depth = 0
+            while (c != null && depth < 12) {
+                val off = longField(c, "f24864c")
+                if (off != null) {
+                    val (ox, oy) = unpackOffset(off)
+                    x += ox
+                    y += oy
+                }
+                c = runCatching {
+                    c!!.javaClass.getDeclaredField("f25773m").apply { isAccessible = true }.get(c)
+                }.getOrNull()
+                depth++
+            }
+            val size2 = longField(coord, "f25783w") ?: return null
+            val (w, h) = unpackSize(size2)
+            if (w <= 0 || h <= 0) return null
+            return Rect(
+                loc[0] + x.toInt(), loc[1] + y.toInt(),
+                loc[0] + x.toInt() + w.toInt(), loc[1] + y.toInt() + h.toInt()
+            )
+        }
+
+        fun walk(node: Any?, depth: Int) {
+            if (node == null || depth > 16 || !visited.add(node)) return
+            seen++
+            val texts = ownSemanticTexts(node)
+            if (texts.isNotEmpty()) textNodes++
+            val r = boundsOf(node)
+            if (r != null) log("SEMRECT d=$depth r=$r texts=${texts.joinToString("|")}")
+            if (texts.isNotEmpty()) log("SEMTEXT d=$depth r=$r texts=${texts.joinToString("|")}")
+            if (texts.isNotEmpty() && r != null) out.add(texts to r)
+            val children = runCatching {
+                node.javaClass.getMethod(
+                    "g", Boolean::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType
+                ).invoke(node, false, false, false) as? List<*>
+            }.getOrNull()
+            children?.forEach { walk(it, depth + 1) }
+        }
+        walk(rootNode, 0)
+        log("SEM walk seen=$seen textNodes=$textNodes out=${out.size} root=${rootNode.javaClass.name}")
+        return out
+    }
+
+    /** 只取这个语义节点自己的文字，不往下钻子节点 */
+    private fun ownSemanticTexts(node: Any): List<String> {
+        val out = ArrayList<String>()
+        var c: Class<*>? = node.javaClass
+        var g = 0
+        while (c != null && c != Any::class.java && g < 4) {
+            g++
+            for (f in c.declaredFields) {
+                if (java.lang.reflect.Modifier.isStatic(f.modifiers)) continue
+                runCatching {
+                    f.isAccessible = true
+                    val v = f.get(node) ?: return@runCatching
+                    when (v) {
+                        is Map<*, *> -> v.values.forEach { extractText(it, out) }
+                        is Collection<*> -> v.forEach {
+                            // 子节点集合不能算进当前节点的文字
+                            if (it != null && !isSemWrapper(it)) extractText(it, out)
+                        }
+                        else -> if (!isSemWrapper(v)) extractText(v, out)
+                    }
+                }
+            }
+            c = c.superclass
+        }
+        return out.distinct()
+    }
+
+    private fun findComposeView(root: View): View? {
+        var found: View? = null
+        fun locate(v: View) {
+            if (found == null && v.javaClass.name.contains("AndroidComposeView")) found = v
+            if (v is ViewGroup) for (i in 0 until v.childCount) locate(v.getChildAt(i))
+        }
+        locate(root)
+        return found
+    }
+
+    /** 遍历 ComposeView 的无障碍节点，返回（文字/描述，屏幕矩形） */
+    private fun a11yTexts(v: View): List<Pair<String, Rect>> {
+        val out = ArrayList<Pair<String, Rect>>()
+        val rootInfo = v.createAccessibilityNodeInfo() ?: return out
+        // Android 13 起 createAccessibilityNodeInfo 返回的是「未封口」实例，
+        // 直接读 childCount/getBoundsInScreen 会抛 IllegalStateException:
+        // Cannot perform this action on a not sealed instance.
+        seal(rootInfo)
+        var count = 0
+        fun walk(info: AccessibilityNodeInfo?, depth: Int) {
+            if (info == null || depth > 14 || count > 500) return
+            count++
+            val r = Rect()
+            runCatching { info.getBoundsInScreen(r) }
+            val t = info.text?.toString()?.trim().orEmpty()
+            val d = info.contentDescription?.toString()?.trim().orEmpty()
+            if (t.isNotEmpty()) out.add(t to Rect(r))
+            if (d.isNotEmpty() && d != t) out.add(d to Rect(r))
+            for (i in 0 until info.childCount) {
+                val child = runCatching { info.getChild(i) }.getOrNull() ?: continue
+                seal(child)
+                walk(child, depth + 1)
+            }
+        }
+        walk(rootInfo, 0)
+        return out
+    }
+
+    /** 反射调用 AccessibilityNodeInfo.seal()；老系统没有这个方法就跳过 */
+    private fun seal(info: AccessibilityNodeInfo) {
+        runCatching { info.javaClass.getMethod("seal").invoke(info) }
+    }
+
+    /** 从一段无障碍文字里剥出设备名（可能是「在线 24小时服务器-TOPAZ-107」这种合在一起的） */
+    private fun extractDeviceName(raw: String): String? {
+        val t = raw.trim()
+        if (t.isEmpty()) return null
+        if (isDeviceToken(t)) return t
+        for (p in t.split(Regex("[\\s\\n\\r]+"))) {
+            if (isDeviceToken(p)) return p
+        }
+        return null
     }
 
     /** 沿视图树找按压点之下最内层的原生 TextView 文字（Compose 卡片没有原生 TextView，通常返回 null） */
