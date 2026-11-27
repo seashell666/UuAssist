@@ -3,4 +3,5 @@
     <gradient android:type="linear" android:angle="150"
         android:startColor="#FFDE73" android:centerColor="#F7C325" android:endColor="#E0A10C" />
     <corners android:radius="22dp" />
+    <stroke android:width="1dp" android:color="#FFE9A8" />
 </shape>

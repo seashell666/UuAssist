@@ -32,12 +32,17 @@ class UuAssistWidget : AppWidgetProvider() {
         const val ACTION_TOGGLE = "com.beike.uuassist.WIDGET_TOGGLE"
         const val EXTRA_WIDGET_ID = "widget_id"
         private const val TARGET_PKG = "com.netease.uuremote"
-        private const val OFF_FG = 0xFFC9C9CE.toInt()
-        private const val STALE_OFF_FG = 0x80C9C9CE.toInt()
+        private const val OFF_FG = 0xFF6A6079.toInt()
+        private const val STALE_OFF_FG = 0x996A6079.toInt()
+        private const val OFF_GLYPH = 0xFFD2505C.toInt()
+        private const val STALE_OFF_GLYPH = 0x99D2505C.toInt()
         private const val ON_FG = 0xFFFFFFFF.toInt()
-        private const val STALE_ON_FG = 0x80FFFFFF.toInt()
-        private const val RING_OFF = 0x22FFFFFF
-        private const val RING_STALE = 0x14FFFFFF
+        private const val STALE_ON_FG = 0xCCFFFFFF.toInt()
+        private const val RING_OFF = 0xFFE9DFF7.toInt()
+        private const val RING_STALE = 0x99E9DFF7.toInt()
+        private const val RING_BUSY = 0xFF8B76D9.toInt()
+        private const val PURPLE_DEEP = 0xFF6E58BE.toInt()
+        private const val STALE_PURPLE = 0x996E58BE.toInt()
 
         /** 状态回写后刷新本模块所有桌面组件 */
         fun refreshAll(context: Context) {
@@ -93,42 +98,51 @@ class UuAssistWidget : AppWidgetProvider() {
         val views = RemoteViews(context.packageName, R.layout.widget_tile)
         val size = RingBitmap.defaultSize(context)
         val now = System.currentTimeMillis()
-        val busy = binding != null && binding.busy.isNotBlank() &&
-            now - binding.busyAt < Binding.BUSY_TIMEOUT_MS
+        val busyPending = binding != null && binding.busy.isNotBlank()
+        val busy = busyPending && now - binding!!.busyAt < Binding.BUSY_TIMEOUT_MS
 
         when {
             binding == null -> {
-                // 还没绑定电脑的占位：深色空圈 + 加号 + 点我绑定
+                // 还没绑定电脑的占位：米白卡片 + 空圈 + 加号 + 点我绑定
                 views.setInt(R.id.tile_root, "setBackgroundResource", R.drawable.bg_off)
-                views.setImageViewBitmap(R.id.widget_ring, RingBitmap.draw(size, 0f, OFF_FG, RING_OFF))
+                views.setImageViewBitmap(R.id.widget_ring, RingBitmap.draw(size, 0f, RING_OFF, RING_OFF))
                 views.setTextViewText(R.id.widget_glyph, "＋")
-                views.setTextColor(R.id.widget_glyph, OFF_FG)
+                views.setTextColor(R.id.widget_glyph, PURPLE_DEEP)
                 views.setTextViewText(R.id.widget_lbl, context.getString(R.string.widget_unbound))
-                views.setTextColor(R.id.widget_lbl, OFF_FG)
+                views.setTextColor(R.id.widget_lbl, PURPLE_DEEP)
             }
             busy -> {
-                // 正在关机 / 重启 / 唤醒：三个点，等探测确认后再定
-                views.setInt(R.id.tile_root, "setBackgroundResource", R.drawable.bg_off)
-                views.setImageViewBitmap(R.id.widget_ring, RingBitmap.draw(size, 0f, OFF_FG, RING_OFF))
+                // 正在关机 / 重启 / 唤醒：淡紫卡片 + 紫色省略号，等探测确认后再定
+                views.setInt(R.id.tile_root, "setBackgroundResource", R.drawable.bg_busy)
+                views.setImageViewBitmap(R.id.widget_ring, RingBitmap.draw(size, 1f, RING_BUSY, RING_OFF))
                 views.setTextViewText(R.id.widget_glyph, "…")
-                views.setTextColor(R.id.widget_glyph, 0xB0FFFFFF.toInt())
+                views.setTextColor(R.id.widget_glyph, PURPLE_DEEP)
                 views.setTextViewText(R.id.widget_lbl, binding.label)
-                views.setTextColor(R.id.widget_lbl, 0xB0FFFFFF.toInt())
+                views.setTextColor(R.id.widget_lbl, OFF_FG)
+            }
+            busyPending -> {
+                // "…" 已经等超时了：绝不再按旧 state 画黄（锁屏亮起最容易被这个坑到）
+                views.setInt(R.id.tile_root, "setBackgroundResource", R.drawable.bg_off)
+                views.setImageViewBitmap(R.id.widget_ring, RingBitmap.draw(size, 0f, RING_OFF, RING_OFF))
+                views.setTextViewText(R.id.widget_glyph, "✕")
+                views.setTextColor(R.id.widget_glyph, OFF_GLYPH)
+                views.setTextViewText(R.id.widget_lbl, binding.label)
+                views.setTextColor(R.id.widget_lbl, OFF_FG)
             }
             binding.state == Binding.STATE_UNKNOWN -> {
                 // 已绑定但还没确认状态（通常是还没找到电脑 IP）：问号
                 views.setInt(R.id.tile_root, "setBackgroundResource", R.drawable.bg_off)
-                views.setImageViewBitmap(R.id.widget_ring, RingBitmap.draw(size, 0f, OFF_FG, RING_OFF))
+                views.setImageViewBitmap(R.id.widget_ring, RingBitmap.draw(size, 0f, RING_OFF, RING_OFF))
                 views.setTextViewText(R.id.widget_glyph, "?")
-                views.setTextColor(R.id.widget_glyph, OFF_FG)
+                views.setTextColor(R.id.widget_glyph, if (binding.stale) STALE_PURPLE else PURPLE_DEEP)
                 views.setTextViewText(R.id.widget_lbl, binding.label)
-                views.setTextColor(R.id.widget_lbl, OFF_FG)
+                views.setTextColor(R.id.widget_lbl, if (binding.stale) STALE_OFF_FG else OFF_FG)
             }
             binding.state == Binding.STATE_ON -> {
                 views.setInt(R.id.tile_root, "setBackgroundResource", R.drawable.bg_on)
                 views.setImageViewBitmap(
                     R.id.widget_ring,
-                    RingBitmap.draw(size, 1f, Color.WHITE, if (binding.stale) RING_STALE else 0x3DFFFFFF)
+                    RingBitmap.draw(size, 1f, Color.WHITE, if (binding.stale) 0x66FFFFFF else 0x3DFFFFFF)
                 )
                 views.setTextViewText(R.id.widget_glyph, "✓")
                 views.setTextColor(R.id.widget_glyph, if (binding.stale) STALE_ON_FG else Color.WHITE)
@@ -136,13 +150,14 @@ class UuAssistWidget : AppWidgetProvider() {
                 views.setTextColor(R.id.widget_lbl, if (binding.stale) STALE_ON_FG else Color.WHITE)
             }
             else -> {
+                // 关着：米白卡片 + 空圈 + 红叉，不再是黑底
                 views.setInt(R.id.tile_root, "setBackgroundResource", R.drawable.bg_off)
                 views.setImageViewBitmap(
                     R.id.widget_ring,
-                    RingBitmap.draw(size, 0f, if (binding.stale) STALE_OFF_FG else OFF_FG, if (binding.stale) RING_STALE else RING_OFF)
+                    RingBitmap.draw(size, 0f, if (binding.stale) RING_STALE else RING_OFF, if (binding.stale) RING_STALE else RING_OFF)
                 )
                 views.setTextViewText(R.id.widget_glyph, "✕")
-                views.setTextColor(R.id.widget_glyph, if (binding.stale) STALE_OFF_FG else OFF_FG)
+                views.setTextColor(R.id.widget_glyph, if (binding.stale) STALE_OFF_GLYPH else OFF_GLYPH)
                 views.setTextViewText(R.id.widget_lbl, binding.label)
                 views.setTextColor(R.id.widget_lbl, if (binding.stale) STALE_OFF_FG else OFF_FG)
             }

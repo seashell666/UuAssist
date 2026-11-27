@@ -1,17 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.UuAssist" parent="Theme.Material3.DayNight.NoActionBar">
+    <style name="Theme.UuAssist" parent="Theme.Material3.Light.NoActionBar">
         <item name="android:statusBarColor">@color/paper</item>
+        <item name="android:navigationBarColor">@color/paper</item>
         <item name="android:windowBackground">@color/paper</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:colorAccent">@color/purple_deep</item>
     </style>
 
-    <!-- 绑定弹窗：只浮一层透明窗，不进 App 页面 -->
+    <!-- 弹窗宿主：只浮一层透明窗，真正的卡片由 UiKit 的 Dialog 画在正中央 -->
     <style name="Theme.UuAssist.Transparent" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowIsTranslucent">true</item>
         <item name="android:windowBackground">@android:color/transparent</item>
         <item name="android:windowNoTitle">true</item>
-        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
         <item name="android:windowAnimationStyle">@null</item>
-        <item name="android:colorAccent">@color/red</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:colorAccent">@color/purple_deep</item>
+        <item name="android:forceDarkAllowed">false</item>
     </style>
 </resources>

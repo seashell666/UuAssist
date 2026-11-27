@@ -1,25 +1,23 @@
 package com.beike.uuassist
 
 import android.app.Activity
+import android.app.Dialog
 import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import com.beike.uuassist.probe.LanProbe
+import com.beike.uuassist.probe.ProbeService
 import com.beike.uuassist.widget.UuAssistWidget
 import java.io.File
 import java.net.DatagramPacket
@@ -33,16 +31,13 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
- * 点桌面组件弹出来的「这台电脑能干什么」菜单。
+ * 点桌面组件弹出来的「这台电脑能干什么」。
  *
- * 关机、重启靠电脑上的小服务（电脑端/server.ps1，监听 8765，带口令）；
- * 唤醒是手机直接发 WOL 魔术包，不需要电脑配合。
- *
- * 交互原则（0.3.5）：
- * - 中间不弹大白框；结果只用底部一行 Toast，详细原因写后台日志
- * - 当前状态下用不上的项直接置灰，不让人点了再看"已经开着"
- * - 不再在主线程提前探 IP：点了立刻出提示，请求全程在后台
- * - 关机/重启下发后 5 秒内可以在底部条上点「取消」
+ * 0.3.6 的交互：
+ * - 卡片在屏幕正中央，米白纸底 + 暖紫，和日刻一个色系；点卡片外任意位置关闭
+ * - 没有底部取消行，也没有「5 秒内取消」的倒计时
+ * - 关机 / 重启 / 唤醒一旦点下就先把组件落成「…」，请求在后台跑
+ * - 结果卡片停 2.5 秒后 0.5 秒淡出，不挡着人
  */
 class PowerMenuActivity : Activity() {
 
@@ -63,10 +58,24 @@ class PowerMenuActivity : Activity() {
         }
     }
 
-    private val pool = Executors.newSingleThreadExecutor { r -> Thread(r, "power").apply { isDaemon = true } }
+    private data class MenuItem(
+        val title: String,
+        val sub: String,
+        val badge: String,
+        val badgeBg: Int,
+        val badgeFg: Int,
+        val enabled: Boolean,
+        val run: () -> Unit
+    )
+
+    private val pool = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "power").apply { isDaemon = true }
+    }
     private val handler = Handler(Looper.getMainLooper())
     private var widgetId = AppWidgetManager.INVALID_APPWIDGET_ID
     private var binding: Binding? = null
+    private var dialog: Dialog? = null
+    private var card: LinearLayout? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,6 +85,8 @@ class PowerMenuActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        dialog?.setOnDismissListener(null)
+        runCatching { dialog?.dismiss() }
         showMenu(intent)
     }
 
@@ -100,90 +111,95 @@ class PowerMenuActivity : Activity() {
             else -> "还没确认状态"
         }
         val hostText = if (b.host.isBlank()) "IP 待识别" else b.host
-
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(0xF21C1C1E.toInt(), dp(20))
-            setPadding(dp(18), dp(14), dp(18), dp(8))
+        val statusColor = when {
+            busy -> UiKit.PURPLE_DEEP
+            isOn -> UiKit.GREEN
+            b.state == Binding.STATE_OFF -> UiKit.RED_DK
+            else -> UiKit.INK3
         }
 
-        // 标题行：名字 + 「换一台」
-        val titleRow = LinearLayout(this).apply {
+        val content = UiKit.card(this)
+        card = content
+
+        // 标题行：短名 + 换一台
+        val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        titleRow.addView(TextView(this).apply {
-            text = b.label
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        titleRow.addView(TextView(this).apply {
-            text = "换一台"
-            setTextColor(0xFFB9B9BF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(dp(10), dp(6), 0, dp(6))
-            setOnClickListener { openChoose() }
-        })
-        content.addView(titleRow)
+        head.addView(UiKit.title(this, b.label), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val change = UiKit.textAction(this, "换一台") { if (!busy) openChoose() }
+        if (busy) {
+            change.alpha = 0.35f
+            change.isEnabled = false
+        }
+        head.addView(change)
+        content.addView(head)
 
-        content.addView(TextView(this).apply {
+        // 状态行：小圆点 + 「电脑开着 · 192.168.0.105」
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, UiKit.dp(this@PowerMenuActivity, 5), 0, 0)
+        }
+        val dot = View(this).apply {
+            background = GradientDrawable().apply {
+                setShape(GradientDrawable.OVAL)
+                setColor(statusColor)
+            }
+        }
+        statusRow.addView(dot, LinearLayout.LayoutParams(UiKit.dp(this, 7), UiKit.dp(this, 7)))
+        statusRow.addView(TextView(this).apply {
             text = "$status · $hostText"
-            setTextColor(0xFF8E8E95.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(0, dp(2), 0, dp(6))
+            setTextColor(UiKit.INK3)
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            includeFontPadding = false
+            setPadding(UiKit.dp(this@PowerMenuActivity, 7), 0, 0, 0)
         })
+        content.addView(statusRow)
 
-        content.addView(divider(0x33FFFFFF.toInt(), dp(1)))
+        content.addView(UiKit.spacer(this, 10))
+        content.addView(UiKit.divider(this))
 
-        // 四项电源/跳转动作：当前用不上的置灰
         val items = listOf(
-            Triple("开机（远程唤醒）", !busy && !isOn) { doWake(b) },
-            Triple("关机", !busy && isOn) { doPower(b, "off", "关机") },
-            Triple("重启", !busy && isOn) { doPower(b, "reboot", "重启") },
-            Triple("去 UU 里控制（打开设备页）", true) {
+            MenuItem(
+                "开机（远程唤醒）", "给电脑发网络唤醒包", "开",
+                UiKit.LILAC, UiKit.PURPLE_DEEP,
+                !busy && !isOn
+            ) { doWake(b) },
+            MenuItem(
+                "关机", "让电脑马上关机", "关",
+                UiKit.RED_WASH, UiKit.RED_DK,
+                !busy && isOn
+            ) { doPower(b, "off", "关机") },
+            MenuItem(
+                "重启", "让电脑马上重启", "重",
+                UiKit.GOLD_WASH, UiKit.GOLD_DEEP,
+                !busy && isOn
+            ) { doPower(b, "reboot", "重启") },
+            MenuItem(
+                "去 UU 里控制", "打开这台电脑的 UU 设备页", "UU",
+                UiKit.LILAC2, UiKit.PURPLE_DEEP,
+                true
+            ) {
                 runCatching { startActivity(intentForDevice(b)) }
                 finish()
             }
         )
-        for ((label, enabled, action) in items) {
-            content.addView(TextView(this).apply {
-                text = label
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                setTextColor(if (enabled) Color.WHITE else 0x59FFFFFF)
-                setPadding(dp(4), dp(14), dp(4), dp(14))
-                isEnabled = enabled
-                if (enabled) setOnClickListener {
-                    action()
-                }
-            })
-            content.addView(divider(0x1AFFFFFF, dp(1)))
+
+        items.forEachIndexed { index, item ->
+            if (index > 0) content.addView(UiKit.divider(this))
+            content.addView(
+                UiKit.itemRow(
+                    this,
+                    item.badge, item.badgeBg, item.badgeFg,
+                    item.title, item.sub, item.enabled, item.run
+                )
+            )
         }
 
-        content.addView(TextView(this).apply {
-            text = "取消"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTextColor(0xFFB9B9BF.toInt())
-            gravity = Gravity.CENTER
-            setPadding(0, dp(14), 0, dp(10))
-            setOnClickListener { finish() }
-        })
-
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(0x66000000)
+        dialog = UiKit.showDialog(this, content).also { d ->
+            d.setOnDismissListener { finish() }
         }
-        content.isClickable = true
-        content.setOnClickListener { }
-        root.addView(
-            content,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                gravity = Gravity.BOTTOM
-                leftMargin = dp(12)
-                rightMargin = dp(12)
-                bottomMargin = dp(14)
-            }
-        )
-        setContentView(root)
 
         // 电脑开着时顺手把 MAC 缓存下来，等它关机后才能被唤醒（后台，不挡界面）
         if (isOn && macOf(this, b.deviceName).isNullOrBlank()) {
@@ -193,15 +209,37 @@ class PowerMenuActivity : Activity() {
 
     // ---------------- 电源动作 ----------------
 
-    private fun doPower(b: Binding, action: String, label: String) {
+    private fun doPower(b: Binding, action: String, actionName: String) {
         val candidates = hostCandidates(b)
         if (candidates.isEmpty()) {
-            toast("找不到 ${b.label} 的 IP")
-            log("power $action ${b.label}: no host")
-            finish()
+            showResult(UiKit.Tone.ERROR, "找不到 ${b.label} 的 IP", "先在登记窗里填一下局域网 IP")
             return
         }
-        log("power $action ${b.label} candidates=$candidates")
+        val prevState = b.state
+        val prevStale = b.stale
+        val prevBusy = b.busy
+        val prevBusyAt = b.busyAt
+        val prevFail = b.failStreak
+
+        // 点下就先落成「关 + 进行中」：锁屏再亮也不会弹回黄色
+        BindStore.update(this, widgetId) {
+            it.state = Binding.STATE_OFF
+            it.stale = false
+            it.busy = action
+            it.busyAt = System.currentTimeMillis()
+            it.failStreak = 0
+        }
+        UuAssistWidget.refreshAll(this)
+        card?.let {
+            UiKit.notice(
+                it, UiKit.Tone.PROGRESS,
+                "正在给 ${b.label} 下发$actionName",
+                "请求在后台发送，不用等这个卡片"
+            )
+        }
+        UiKit.fitDialog(this, dialog)
+        ProbeService.requestProbe(this, 5_000)
+
         pool.execute {
             var okHost: String? = null
             for (h in candidates) {
@@ -216,19 +254,38 @@ class PowerMenuActivity : Activity() {
             if (host != null) {
                 BindStore.update(this, widgetId) {
                     it.host = host
+                    it.state = Binding.STATE_OFF
+                    it.stale = false
                     it.busy = action
                     it.busyAt = System.currentTimeMillis()
-                    it.stale = false
+                    it.failStreak = 0
+                }
+                UuAssistWidget.refreshAll(this)
+                ProbeService.requestProbe(this, 3_000)
+                handler.post {
+                    val sub = if (action == "off") {
+                        "电脑即将关机，方块会自动变成关闭状态"
+                    } else {
+                        "电脑即将重启，方块会先变黑再自己变亮"
+                    }
+                    showResult(UiKit.Tone.OK, "${actionName}指令已下发", sub)
+                }
+            } else {
+                BindStore.update(this, widgetId) {
+                    it.state = prevState
+                    it.stale = prevStale
+                    it.busy = prevBusy
+                    it.busyAt = prevBusyAt
+                    it.failStreak = prevFail
                 }
                 UuAssistWidget.refreshAll(this)
                 handler.post {
-                    toast("$label 指令已送到 ${b.label}")
-                    showCancelBar(b.label, label, host, action)
-                }
-            } else {
-                handler.post {
-                    toast("没连上 ${b.label} 的电源服务")
-                    finish()
+                    val sub = if (b.host == "192.168.0.105" || b.label == "105") {
+                        "105 还没装电源服务；要在电脑上装一次才能关机/重启"
+                    } else {
+                        "检查电脑是否开着、IP 是否正确、电源服务是否在跑"
+                    }
+                    showResult(UiKit.Tone.ERROR, "没连上 ${b.label} 的电源服务", sub)
                 }
             }
         }
@@ -237,103 +294,75 @@ class PowerMenuActivity : Activity() {
     private fun doWake(b: Binding) {
         val mac = macOf(this, b.deviceName)
         if (mac.isNullOrBlank()) {
-            toast("还不知道 ${b.label} 的网卡地址")
-            log("wake ${b.label}: no mac")
-            finish()
+            showResult(
+                UiKit.Tone.ERROR,
+                "还不知道 ${b.label} 的网卡地址",
+                "电脑开着时点一次方块会自动取；或先在电脑上装一次电源服务"
+            )
             return
         }
         val hosts = hostCandidates(b)
+        val prevState = b.state
+        val prevBusy = b.busy
+        val prevBusyAt = b.busyAt
+
         BindStore.update(this, widgetId) {
+            it.state = Binding.STATE_OFF
+            it.stale = false
             it.busy = Binding.BUSY_WAKE
             it.busyAt = System.currentTimeMillis()
-            it.stale = false
+            it.failStreak = 0
         }
         UuAssistWidget.refreshAll(this)
+        card?.let {
+            UiKit.notice(
+                it, UiKit.Tone.PROGRESS,
+                "正在唤醒 ${b.label}",
+                "已经发出网络唤醒包，等电脑自己起来"
+            )
+        }
+        UiKit.fitDialog(this, dialog)
+        ProbeService.requestProbe(this, 5_000)
+
         pool.execute {
             val ok = sendWol(mac, hosts)
             log("wake ${b.label} mac=$mac targets=$hosts ok=$ok")
             if (!ok) {
-                BindStore.update(this, widgetId) { it.busy = "" }
-                UuAssistWidget.refreshAll(this)
-            }
-            handler.post {
-                toast(if (ok) "唤醒包已发出，等 30 秒看组件" else "唤醒包发送失败")
-                finish()
-            }
-        }
-    }
-
-    /** 关机/重启下发成功后的 5 秒取消条（底部一条，不是大白框） */
-    private fun showCancelBar(label: String, actionName: String, host: String, action: String) {
-        log("showCancelBar $actionName isFinishing=$isFinishing isDestroyed=$isDestroyed")
-        if (isFinishing || isDestroyed) return
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(0xF21C1C1E.toInt(), dp(18))
-            setPadding(dp(16), dp(12), dp(12), dp(12))
-        }
-        val msgText = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setText("${actionName}指令已下发，5 秒内可取消")
-        }
-        card.addView(msgText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        card.addView(TextView(this).apply {
-            setText("取消$actionName")
-            setTextColor(0xFFFFC24B.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(dp(10), dp(6), dp(4), dp(6))
-            setOnClickListener { cancelPower(label, actionName, host, action) }
-        })
-
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.TRANSPARENT) }
-        root.addView(
-            card,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                gravity = Gravity.BOTTOM
-                leftMargin = dp(16)
-                rightMargin = dp(16)
-                bottomMargin = dp(30)
-            }
-        )
-        setContentView(root)
-
-        var left = 5
-        val ticker = object : Runnable {
-            override fun run() {
-                if (isFinishing || isDestroyed) return
-                if (left <= 0) {
-                    finish()
-                    return
+                BindStore.update(this, widgetId) {
+                    it.state = prevState
+                    it.busy = prevBusy
+                    it.busyAt = prevBusyAt
                 }
-                msgText.text = "${actionName}指令已下发，${left} 秒内可取消"
-                left -= 1
-                handler.postDelayed(this, 1000)
-            }
-        }
-        handler.postDelayed(ticker, 1000)
-    }
-
-    private fun cancelPower(label: String, actionName: String, host: String, action: String) {
-        toast("正在取消…")
-        pool.execute {
-            val r = httpPost(host, "abort")
-            log("abort $action ${label} -> $host ok=${r.first} ${r.second}")
-            if (r.first) {
-                BindStore.update(this, widgetId) { it.busy = "" }
                 UuAssistWidget.refreshAll(this)
             }
             handler.post {
-                toast(if (r.first) "已取消$actionName" else "来不及了，已经${actionName}了")
-                finish()
+                if (ok) {
+                    showResult(
+                        UiKit.Tone.OK,
+                        "唤醒包已发出",
+                        "电脑启动后，这个方块会自己变亮"
+                    )
+                } else {
+                    showResult(
+                        UiKit.Tone.ERROR,
+                        "唤醒包发送失败",
+                        "检查手机和电脑是否在同一个 Wi-Fi，或电脑是否开了网络唤醒"
+                    )
+                }
             }
         }
+    }
+
+    private fun showResult(tone: UiKit.Tone, title: String, sub: String) {
+        if (isFinishing || isDestroyed) return
+        val c = card ?: return
+        UiKit.notice(c, tone, title, sub)
+        UiKit.fitDialog(this, dialog)
+        UiKit.autoFade(dialog, c, 2_500, 500) { finish() }
     }
 
     // ---------------- 网络 ----------------
 
-    /** 这台电脑可能用的 IP：绑定里记的 / UU 缓存里的 / 名字末尾数字推出来的 */
     private fun hostCandidates(b: Binding): List<String> {
         val out = LinkedHashSet<String>()
         if (LanProbe.isIpv4(b.host) && LanProbe.isPrivate(b.host)) out.add(b.host)
@@ -454,24 +483,6 @@ class PowerMenuActivity : Activity() {
         finish()
     }
 
-    // ---------------- 小工具 ----------------
-
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
-
-    private fun rounded(color: Int, radius: Int): GradientDrawable = GradientDrawable().apply {
-        setColor(color)
-        cornerRadius = radius.toFloat()
-    }
-
-    private fun divider(color: Int, height: Int): View = View(this).apply {
-        setBackgroundColor(color)
-        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height)
-    }
-
-    private fun toast(msg: String) {
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-    }
-
     private fun log(msg: String) {
         Log.i(TAG, msg)
         runCatching {
@@ -484,7 +495,9 @@ class PowerMenuActivity : Activity() {
 
     override fun onDestroy() {
         log("PowerMenu onDestroy")
+        dialog?.setOnDismissListener(null)
         handler.removeCallbacksAndMessages(null)
+        runCatching { pool.shutdown() }
         super.onDestroy()
     }
 }

@@ -1,37 +1,35 @@
 package com.beike.uuassist
 
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.Dialog
 import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.os.Bundle
-import android.text.InputType
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import com.beike.uuassist.probe.LanProbe
 import com.beike.uuassist.probe.ProbeService
 import com.beike.uuassist.widget.UuAssistWidget
 
 /**
- * 两个用途，共用同一个窗口：
+ * 两个用途，共用同一个居中卡片：
  *
- * 1) 登记 / 编辑一台电脑（长按 UU 里的设备卡片拉起）：
- *    只写电脑档案（显示名 + 局域网 IP），不往桌面钉组件。
- *    桌面方块由用户自己从组件列表拖，拖出来是「未绑定」，点它再选电脑。
+ * 1) 登记 / 编辑一台电脑（长按 UU 里的设备卡片拉起）：只写电脑档案，不往桌面钉组件。
+ * 2) 给一个桌面方块选电脑（点未绑定方块 / 菜单「换一台」拉起）：选一台就绑上。
  *
- * 2) 给一个桌面方块选电脑（点未绑定方块 / 菜单里「换一台」拉起）：
- *    列出 UU 里见过的电脑（登记过的在前），选一台就绑上。
- *
- * 启动模式是 singleInstance：上一张卡片的窗口还在时又长按另一张，走 onNewIntent 换内容。
+ * 0.3.6 的交互：米白卡片居中，点卡片外任意位置即取消；不再放「取消」按钮。
  */
 class BindConfigActivity : Activity() {
 
-    private var dialog: AlertDialog? = null
+    private var dialog: Dialog? = null
+    private var finishing = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -41,7 +39,7 @@ class BindConfigActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        dialog?.dismiss()
+        closeDialog()
         showDialog(intent)
     }
 
@@ -71,178 +69,290 @@ class BindConfigActivity : Activity() {
         showRegister(deviceName)
     }
 
-    /** 长按落点识别不出来时的兜底：绝不默认第一台，让用户自己点 */
-    private fun showCandidatePicker(names: Array<String>) {
-        if (UuA11yService.instance == null) {
-            toast("开启「无障碍」后，长按就能直接认出你按的是哪台")
-        }
-        val builder = AlertDialog.Builder(this)
-            .setTitle("你按的是哪台电脑？")
-            .setItems(names) { _, which ->
-                dialog?.dismiss()
-                showRegister(names[which])
-            }
-            .setNegativeButton("取消") { _, _ -> finish() }
-        if (UuA11yService.instance == null) {
-            builder.setPositiveButton("去开启") { _, _ ->
-                runCatching {
-                    startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                }
+    private fun showCard(content: LinearLayout) {
+        dialog = UiKit.showDialog(this, content).also { d ->
+            d.setOnDismissListener {
+                finishing = true
                 finish()
             }
         }
-        dialog = builder
-            .setOnCancelListener { finish() }
-            .show()
     }
 
-    /** 登记 / 编辑一台电脑的档案 */
+    private fun closeDialog() {
+        dialog?.setOnDismissListener(null)
+        runCatching { dialog?.dismiss() }
+        dialog = null
+    }
+
+    /** 换下一张卡片时，不触发整页 finish */
+    private fun switchTo(build: () -> Unit) {
+        closeDialog()
+        build()
+    }
+
+    // ---------------- 登记 / 编辑电脑档案 ----------------
+
     private fun showRegister(deviceName: String) {
         val profile = BindStore.getProfile(this, deviceName)
         val editing = profile != null
-        val pad = (16 * resources.displayMetrics.density).toInt()
+        val content = UiKit.card(this)
+        content.addView(UiKit.title(this, if (editing) "编辑这台电脑" else "登记这台电脑"))
+        content.addView(UiKit.subtitle(this,
+            if (editing) "改的是这台电脑的档案，绑着它的桌面方块会一起更新"
+            else "只登记档案，不会往桌面钉方块"
+        ))
+        content.addView(UiKit.spacer(this, 16))
 
-        fun field(text: String, hint: String, numeric: Boolean = false) = EditText(this).apply {
-            inputType = if (numeric) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI else InputType.TYPE_CLASS_TEXT
-            setText(text)
-            setSelection(text.length)
-            this.hint = hint
-            setSingleLine()
-            setPadding(pad, pad / 3, pad, pad / 3)
+        val rawEdit: EditText?
+        if (deviceName.isBlank()) {
+            val (rawWrap, raw) = UiKit.fieldBlock(
+                this, "UU 里显示的电脑名", "如 TOPAZ-107", "", false
+            )
+            content.addView(rawWrap)
+            content.addView(UiKit.spacer(this, 12))
+            rawEdit = raw
+        } else {
+            rawEdit = null
         }
 
-        // 长按进来一般都有原始设备名；没有（手动登记）才多要一个「原始名字」
-        val rawEdit = if (deviceName.isBlank()) field("", "UU 里显示的电脑名（如 TOPAZ-107）") else null
         val labelDefault = profile?.label ?: BindStore.shortLabel(deviceName).ifBlank { deviceName }
-        val hostDefault = profile?.host ?: BindStore.deriveHost(deviceName, wifiIp())
-        val nameEdit = field(labelDefault, "组件上显示的名字（如 107）")
-        val ipEdit = field(hostDefault, "局域网 IP（可留空自动识别）", numeric = true)
-        val tip = TextView(this).apply {
-            text = "IP 留空会自动认：名字末尾数字当 IP（TOPAZ-107 → .107），或用 UU 缓存里的地址。"
-            textSize = 12f
-            setPadding(pad, pad / 6, pad, 0)
-            setTextColor(0xFF9A9AA0.toInt())
-        }
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, 0)
-            rawEdit?.let {
-                addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            }
-            addView(nameEdit, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = pad / 2 })
-            addView(ipEdit, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = pad / 2 })
-            addView(tip)
-        }
+        val (nameWrap, nameEdit) = UiKit.fieldBlock(
+            this, "桌面方块上显示的名字", "如 107", labelDefault, false
+        )
+        content.addView(nameWrap)
+        content.addView(UiKit.spacer(this, 12))
 
-        val title = when {
-            editing -> "编辑这台电脑"
-            deviceName.isBlank() -> "登记一台电脑"
-            else -> "登记这台电脑"
+        val hostDefault = profile?.host ?: BindStore.deriveHost(deviceName, wifiIp())
+        val (ipWrap, ipEdit) = UiKit.fieldBlock(
+            this, "局域网 IP", "可留空自动识别，如 192.168.0.107", hostDefault, true
+        )
+        content.addView(ipWrap)
+        content.addView(UiKit.spacer(this, 9))
+
+        content.addView(TextView(this).apply {
+            text = "IP 留空会自动认：名字末尾数字当 IP（TOPAZ-107 → .107），或用 UU 缓存里的地址。"
+            setTextColor(UiKit.INK3)
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            includeFontPadding = false
+            setLineSpacing(UiKit.dp(this@BindConfigActivity, 3).toFloat(), 1f)
+        })
+
+        val error = TextView(this).apply {
+            setTextColor(UiKit.RED_DK)
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            includeFontPadding = false
+            visibility = View.GONE
+            setPadding(0, UiKit.dp(this@BindConfigActivity, 8), 0, 0)
         }
-        dialog = AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(container)
-            .setNegativeButton("取消") { _, _ -> finish() }
-            .setPositiveButton("保存") { _, _ ->
-                val raw = rawEdit?.text?.toString()?.trim().orEmpty().ifBlank { deviceName }
-                val label = nameEdit.text.toString().trim().ifBlank { BindStore.shortLabel(raw) }
-                val host = ipEdit.text.toString().trim()
-                if (raw.isBlank()) {
-                    toast("电脑名不能为空")
-                    return@setPositiveButton
-                }
-                BindStore.putProfile(this, Profile(raw, label, host, profile?.certCn ?: ""))
-                UuAssistWidget.refreshAll(this)
-                ProbeService.ensureStarted(this)
-                toast("已登记 $label")
-                finish()
+        content.addView(error)
+
+        content.addView(UiKit.spacer(this, 12))
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        actions.addView(UiKit.primaryButton(this, "保存") {
+            val raw = rawEdit?.text?.toString()?.trim().orEmpty().ifBlank { deviceName }
+            val label = nameEdit.text.toString().trim().ifBlank { BindStore.shortLabel(raw) }
+            val host = ipEdit.text.toString().trim()
+            if (raw.isBlank()) {
+                error.text = "电脑名不能为空"
+                error.visibility = View.VISIBLE
+                return@primaryButton
             }
-            .setOnCancelListener { finish() }
-            .show()
+            if (host.isNotBlank() && !LanProbe.isIpv4(host)) {
+                error.text = "IP 格式不对，应该是 192.168.0.107 这样"
+                error.visibility = View.VISIBLE
+                return@primaryButton
+            }
+            BindStore.putProfile(this, Profile(raw, label, host, profile?.certCn ?: ""))
+            UuAssistWidget.refreshAll(this)
+            ProbeService.ensureStarted(this)
+            ProbeService.requestProbe(this, 1_000)
+            UiKit.notice(
+                content, UiKit.Tone.OK,
+                "已登记 $label",
+                "电脑档案已保存；桌面方块不会新增，绑定关系不变"
+            )
+            UiKit.fitDialog(this, dialog)
+            UiKit.autoFade(dialog, content, 1_500, 400) { finish() }
+        })
+        content.addView(actions)
+
+        showCard(content)
     }
 
-    /** 点未绑定方块：选一台电脑 */
+    // ---------------- 给方块选电脑 ----------------
+
     private fun showChoose(widgetId: Int) {
         val computers = BindStore.knownComputers(this, wifiIp())
         if (computers.isEmpty()) {
             showManualChoose(widgetId)
             return
         }
-        val rows = computers.map { c ->
-            if (c.host.isBlank()) "${c.label}　IP 待识别" else "${c.label}　${c.host}"
-        }.toTypedArray()
         val bound = BindStore.getBinding(this, widgetId) != null
-        val builder = AlertDialog.Builder(this)
-            .setTitle("这个方块控制哪台电脑？")
-            .setItems(rows) { _, which ->
-                dialog?.dismiss()
-                bind(widgetId, computers[which])
-            }
+        val content = UiKit.card(this)
+        content.addView(UiKit.title(this, "这个方块控制哪台电脑？"))
+        content.addView(UiKit.subtitle(this, "选一台电脑，这个桌面方块以后就归它管"))
+        content.addView(UiKit.spacer(this, 14))
+
+        computers.forEachIndexed { index, p ->
+            if (index > 0) content.addView(UiKit.divider(this))
+            val host = if (p.host.isBlank()) "IP 待识别" else p.host
+            val badge = if (p.label.length <= 3) p.label else "PC"
+            content.addView(UiKit.itemRow(
+                this, badge, UiKit.LILAC, UiKit.PURPLE_DEEP,
+                p.label, host, true
+            ) {
+                bind(widgetId, p, content)
+            })
+        }
+
         if (bound) {
-            // 已绑定的方块从「换一台」进来时，顺手给一个解绑出口；
-            // 解绑只清组件绑定，电脑档案留着，下次还能从名单里选回来。
-            builder.setNegativeButton("解绑这个方块") { _, _ ->
-                dialog?.dismiss()
+            content.addView(UiKit.spacer(this, 6))
+            content.addView(UiKit.divider(this))
+            content.addView(UiKit.spacer(this, 10))
+            val footer = LinearLayout(this).apply { gravity = Gravity.START }
+            footer.addView(UiKit.dangerButton(this, "解绑这个方块") {
                 BindStore.removeBinding(this, widgetId)
                 UuAssistWidget.refreshAll(this)
                 ProbeService.ensureStarted(this)
-                toast("已解绑，方块变回「点我绑定」")
-                finish()
-            }
-        } else {
-            builder.setNegativeButton("取消") { _, _ -> finish() }
+                UiKit.notice(
+                    content, UiKit.Tone.OK,
+                    "已解绑",
+                    "方块变回「点我绑定」，电脑档案还在，下次还能选回来"
+                )
+                UiKit.fitDialog(this, dialog)
+                UiKit.autoFade(dialog, content, 1_500, 400) { finish() }
+            })
+            content.addView(footer)
         }
-        dialog = builder
-            .setOnCancelListener { finish() }
-            .show()
+
+        showCard(content)
     }
 
-    /** 名单为空（从没打开过 UU）时的兜底：手动填一台 */
-    private fun showManualChoose(widgetId: Int) {
-        val pad = (16 * resources.displayMetrics.density).toInt()
-        fun field(text: String, hint: String, numeric: Boolean = false) = EditText(this).apply {
-            inputType = if (numeric) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI else InputType.TYPE_CLASS_TEXT
-            setText(text)
-            setSelection(text.length)
-            this.hint = hint
-            setSingleLine()
-            setPadding(pad, pad / 3, pad, pad / 3)
-        }
-        val rawEdit = field("", "UU 里显示的电脑名（如 TOPAZ-107）")
-        val labelEdit = field("", "组件上显示的名字（如 107）")
-        val ipEdit = field("", "局域网 IP（可留空自动识别）", numeric = true)
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, 0)
-            addView(rawEdit, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            addView(labelEdit, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = pad / 2 })
-            addView(ipEdit, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = pad / 2 })
-        }
-        dialog = AlertDialog.Builder(this)
-            .setTitle("手动登记一台电脑")
-            .setView(container)
-            .setNegativeButton("取消") { _, _ -> finish() }
-            .setPositiveButton("绑定") { _, _ ->
-                val raw = rawEdit.text.toString().trim()
-                if (raw.isBlank()) {
-                    toast("电脑名不能为空")
-                    return@setPositiveButton
-                }
-                val label = labelEdit.text.toString().trim().ifBlank { BindStore.shortLabel(raw) }
-                val host = ipEdit.text.toString().trim()
-                bind(widgetId, Profile(raw, label, host))
-            }
-            .setOnCancelListener { finish() }
-            .show()
-    }
-
-    private fun bind(widgetId: Int, p: Profile) {
+    private fun bind(widgetId: Int, p: Profile, content: LinearLayout) {
         BindStore.putProfile(this, p)
         BindStore.bindWidget(this, widgetId, p)
         UuAssistWidget.refreshAll(this)
         ProbeService.ensureStarted(this)
-        toast("已绑定 ${p.label}")
-        finish()
+        ProbeService.requestProbe(this, 1_000)
+        UiKit.notice(
+            content, UiKit.Tone.OK,
+            "已绑定 ${p.label}",
+            "方块会在几秒内显示这台电脑的开关状态"
+        )
+        UiKit.fitDialog(this, dialog)
+        UiKit.autoFade(dialog, content, 1_500, 400) { finish() }
+    }
+
+    /** 名单为空（从没打开过 UU）时的兜底：手动填一台 */
+    private fun showManualChoose(widgetId: Int) {
+        val content = UiKit.card(this)
+        content.addView(UiKit.title(this, "手动登记一台电脑"))
+        content.addView(UiKit.subtitle(this, "UU 里还没见过电脑，先填一台也能用"))
+        content.addView(UiKit.spacer(this, 16))
+
+        val (rawWrap, rawEdit) = UiKit.fieldBlock(
+            this, "UU 里显示的电脑名", "如 TOPAZ-107", "", false
+        )
+        content.addView(rawWrap)
+        content.addView(UiKit.spacer(this, 12))
+        val (labelWrap, labelEdit) = UiKit.fieldBlock(
+            this, "桌面方块上显示的名字", "如 107", "", false
+        )
+        content.addView(labelWrap)
+        content.addView(UiKit.spacer(this, 12))
+        val (ipWrap, ipEdit) = UiKit.fieldBlock(
+            this, "局域网 IP", "可留空自动识别", "", true
+        )
+        content.addView(ipWrap)
+
+        val error = TextView(this).apply {
+            setTextColor(UiKit.RED_DK)
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            includeFontPadding = false
+            visibility = View.GONE
+            setPadding(0, UiKit.dp(this@BindConfigActivity, 8), 0, 0)
+        }
+        content.addView(error)
+        content.addView(UiKit.spacer(this, 12))
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        actions.addView(UiKit.primaryButton(this, "绑定") {
+            val raw = rawEdit.text.toString().trim()
+            val label = labelEdit.text.toString().trim().ifBlank { BindStore.shortLabel(raw) }
+            val host = ipEdit.text.toString().trim()
+            if (raw.isBlank()) {
+                error.text = "电脑名不能为空"
+                error.visibility = View.VISIBLE
+                return@primaryButton
+            }
+            if (host.isNotBlank() && !LanProbe.isIpv4(host)) {
+                error.text = "IP 格式不对，应该是 192.168.0.107 这样"
+                error.visibility = View.VISIBLE
+                return@primaryButton
+            }
+            bind(widgetId, Profile(raw, label, host), content)
+        })
+        content.addView(actions)
+        showCard(content)
+    }
+
+    /** 长按落点识别不出来时的兜底：绝不默认第一台，让用户自己点 */
+    private fun showCandidatePicker(names: Array<String>) {
+        val content = UiKit.card(this)
+        content.addView(UiKit.title(this, "你按的是哪台电脑？"))
+        content.addView(UiKit.subtitle(this, "长按的落点没认出来，先手动选一台"))
+        content.addView(UiKit.spacer(this, 12))
+
+        names.forEachIndexed { index, name ->
+            if (index > 0) content.addView(UiKit.divider(this))
+            val short = BindStore.shortLabel(name)
+            content.addView(UiKit.itemRow(
+                this, if (short.length <= 3) short else "PC",
+                UiKit.LILAC, UiKit.PURPLE_DEEP,
+                short, name, true
+            ) {
+                switchTo { showRegister(name) }
+            })
+        }
+
+        if (UuA11yService.instance == null) {
+            content.addView(UiKit.spacer(this, 12))
+            val hint = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = GradientDrawable().apply {
+                    setColor(UiKit.LILAC)
+                    cornerRadius = UiKit.dp(this@BindConfigActivity, 16).toFloat()
+                    setStroke(UiKit.dp(this@BindConfigActivity, 1), UiKit.LILAC2)
+                }
+                setPadding(
+                    UiKit.dp(this@BindConfigActivity, 14),
+                    UiKit.dp(this@BindConfigActivity, 11),
+                    UiKit.dp(this@BindConfigActivity, 14),
+                    UiKit.dp(this@BindConfigActivity, 7)
+                )
+            }
+            hint.addView(TextView(this).apply {
+                text = "开启「无障碍」后，长按就能直接认出你按的是哪台，不用每次手动选。"
+                setTextColor(UiKit.INK2)
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                includeFontPadding = false
+                setLineSpacing(UiKit.dp(this@BindConfigActivity, 3).toFloat(), 1f)
+            })
+            hint.addView(UiKit.textAction(this, "去开启") {
+                runCatching {
+                    startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
+                finish()
+            })
+            content.addView(hint)
+        }
+
+        showCard(content)
     }
 
     private fun wifiIp(): String? {
@@ -259,7 +369,11 @@ class BindConfigActivity : Activity() {
         return null
     }
 
-    private fun toast(msg: String) {
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    override fun onDestroy() {
+        if (!finishing) {
+            dialog?.setOnDismissListener(null)
+            runCatching { dialog?.dismiss() }
+        }
+        super.onDestroy()
     }
 }

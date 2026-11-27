@@ -34,8 +34,9 @@ import java.util.concurrent.Executors
  * 局域网探测前台服务：不开 UU 远程、不开模块界面，组件也能几秒内跟上电脑开关机。
  *
  * 怎么做到低能耗：
- * - 亮屏时每 5 秒探一次（TCP 连 3389，一两个数据包的事）；灭屏后降到 2 分钟一次，
+ * - 亮屏时每 3 秒探一次（TCP 连 3389，一两个数据包的事）；灭屏后降到 30 秒一次，
  *   系统真睡下去时定时器根本不跑，相当于零消耗；一亮屏立刻探一次，所以看到的就是最新状态。
+ * - 电源动作下发后额外插一次 5 秒后的探测，关机/开机结果更快落下来。
  * - 不持任何 wake lock，不刷 GPS、不扫 Wi-Fi。
  * - 只有「已知 IP 连不上」时才会偶尔扫一次网段找电脑（十分钟最多一次）。
  *
@@ -47,8 +48,10 @@ class ProbeService : Service() {
         private const val TAG = "UuAssist"
         private const val CHANNEL_ID = "probe"
         private const val NOTIF_ID = 1001
-        const val INTERVAL_SCREEN_ON = 5_000L
-        const val INTERVAL_SCREEN_OFF = 120_000L
+        const val ACTION_PROBE_NOW = "com.beike.uuassist.PROBE_NOW"
+        private const val EXTRA_DELAY_MS = "probe_delay_ms"
+        const val INTERVAL_SCREEN_ON = 3_000L
+        const val INTERVAL_SCREEN_OFF = 30_000L
         private const val TARGET_PKG = "com.netease.uuremote"
 
         /** 本进程里服务是否活着。开机后 MIUI 常把「后台起前台服务」拦掉，
@@ -83,6 +86,25 @@ class ProbeService : Service() {
                     Log.i(TAG, "root start exit=${p.exitValue()} alive=$alive")
                 }.onFailure { Log.w(TAG, "root start err: ${it.message}") }
             }.start()
+        }
+
+        /**
+         * 电源动作下发后立刻排一次探测：不用等下一个 3 秒周期，关机/开机结果更快落下来。
+         * 如果服务已经活着，就只改下一次 tick 的时间；没活着则顺带拉起。
+         */
+        fun requestProbe(ctx: Context, delayMs: Long) {
+            if (!BindStore.hasBindings(ctx)) return
+            runCatching {
+                ContextCompat.startForegroundService(
+                    ctx,
+                    Intent(ctx, ProbeService::class.java)
+                        .setAction(ACTION_PROBE_NOW)
+                        .putExtra(EXTRA_DELAY_MS, delayMs)
+                )
+            }.onFailure {
+                Log.w(TAG, "request probe err: ${it.message}")
+                startViaRoot()
+            }
         }
     }
 
@@ -134,7 +156,11 @@ class ProbeService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        scheduleNext(300)
+        if (intent?.action == ACTION_PROBE_NOW) {
+            scheduleNext(intent.getLongExtra(EXTRA_DELAY_MS, 0L).coerceAtLeast(0L))
+        } else {
+            scheduleNext(300)
+        }
         return START_STICKY
     }
 

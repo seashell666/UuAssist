@@ -374,8 +374,12 @@ object BindStore {
             // 关机：确认离线了，"…"可以收掉
             if (b.busy == Binding.BUSY_OFF && b.failStreak >= 2) b.busy = ""
         }
-        // 兜底：任何进行中超过 150 秒都没结果，收掉，回到真实状态
-        if (b.busy.isNotBlank() && now - b.busyAt > Binding.BUSY_TIMEOUT_MS) b.busy = ""
+        // 兜底：任何进行中超过 150 秒都没结果，收掉，并把旧的开机态翻成关机，
+        // 避免锁屏再亮时按旧 state 画成黄色（关机确认慢/探测服务被杀时尤其重要）。
+        if (b.busy.isNotBlank() && now - b.busyAt > Binding.BUSY_TIMEOUT_MS) {
+            b.busy = ""
+            if (b.state == Binding.STATE_ON) b.state = Binding.STATE_OFF
+        }
         applyEffective(b, now)
         root.put(widgetId.toString(), toJson(b))
         saveRoot(ctx, root)
