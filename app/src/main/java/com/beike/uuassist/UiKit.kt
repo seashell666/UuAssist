@@ -20,6 +20,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 
 /**
  * 日刻 DayTally 的视觉语言，集中在这里：
@@ -342,6 +343,38 @@ object UiKit {
         val width = (owner.resources.displayMetrics.widthPixels * 0.88f).toInt()
         w.setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT)
         w.setGravity(Gravity.CENTER)
+    }
+
+    private var lastToast: Toast? = null
+
+    /**
+     * 底部半透明小胶囊，只放一行字。
+     * 和系统「Shell 已被授予超级用户权限」那种提示一样：不挡桌面、不抢焦点、自己淡出。
+     */
+    fun capsuleToast(context: Context, text: String, tone: Tone = Tone.OK): Toast {
+        lastToast?.cancel()
+        val c = context.applicationContext
+        val view = TextView(c).apply {
+            this.text = text
+            gravity = Gravity.CENTER
+            setTextColor(if (tone == Tone.ERROR) RED_DK else INK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            includeFontPadding = false
+            setPadding(dp(c, 17), dp(c, 8), dp(c, 17), dp(c, 8))
+            background = GradientDrawable().apply {
+                setColor(0xCCFBF8FF.toInt())
+                cornerRadius = dp(c, 26).toFloat()
+            }
+        }
+        val toast = Toast(c).apply {
+            this.view = view
+            duration = Toast.LENGTH_LONG
+            setGravity(Gravity.BOTTOM, 0, dp(c, 94))
+        }
+        lastToast = toast
+        toast.show()
+        return toast
     }
 
     /** 在已经显示的卡片上换成一条结果提示：图标 + 标题 + 说明 */

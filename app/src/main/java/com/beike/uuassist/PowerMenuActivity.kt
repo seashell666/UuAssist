@@ -14,6 +14,7 @@ import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.beike.uuassist.probe.LanProbe
@@ -36,8 +37,9 @@ import java.util.concurrent.Executors
  * 0.3.6 的交互：
  * - 卡片在屏幕正中央，米白纸底 + 暖紫，和日刻一个色系；点卡片外任意位置关闭
  * - 没有底部取消行，也没有「5 秒内取消」的倒计时
+ * - 电源动作点下就收掉菜单，改成底部半透明小胶囊提示；不挡桌面、不抢焦点
  * - 关机 / 重启 / 唤醒一旦点下就先把组件落成「…」，请求在后台跑
- * - 结果卡片停 2.5 秒后 0.5 秒淡出，不挡着人
+ * - 确认关机后组件回到旧版黑底灰叉，最醒目
  */
 class PowerMenuActivity : Activity() {
 
@@ -76,6 +78,7 @@ class PowerMenuActivity : Activity() {
     private var binding: Binding? = null
     private var dialog: Dialog? = null
     private var card: LinearLayout? = null
+    private var toastMode = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -212,7 +215,7 @@ class PowerMenuActivity : Activity() {
     private fun doPower(b: Binding, action: String, actionName: String) {
         val candidates = hostCandidates(b)
         if (candidates.isEmpty()) {
-            showResult(UiKit.Tone.ERROR, "找不到 ${b.label} 的 IP", "先在登记窗里填一下局域网 IP")
+            showResult(UiKit.Tone.ERROR, "找不到 ${b.label} 的 IP")
             return
         }
         val prevState = b.state
@@ -230,17 +233,13 @@ class PowerMenuActivity : Activity() {
             it.failStreak = 0
         }
         UuAssistWidget.refreshAll(this)
-        card?.let {
-            UiKit.notice(
-                it, UiKit.Tone.PROGRESS,
-                "正在给 ${b.label} 下发$actionName",
-                "请求在后台发送，不用等这个卡片"
-            )
-        }
-        UiKit.fitDialog(this, dialog)
+        prepareToastMode()
+        UiKit.capsuleToast(this, "正在下发$actionName…", UiKit.Tone.PROGRESS)
         ProbeService.requestProbe(this, 5_000)
 
         pool.execute {
+            // 关机前确保 MAC 已缓存；否则电脑关了以后，下次「开机」就没有魔术包地址
+            if (macOf(this, b.deviceName).isNullOrBlank()) fetchMac(b)
             var okHost: String? = null
             for (h in candidates) {
                 val r = httpPost(h, action)
@@ -263,12 +262,7 @@ class PowerMenuActivity : Activity() {
                 UuAssistWidget.refreshAll(this)
                 ProbeService.requestProbe(this, 3_000)
                 handler.post {
-                    val sub = if (action == "off") {
-                        "电脑即将关机，方块会自动变成关闭状态"
-                    } else {
-                        "电脑即将重启，方块会先变黑再自己变亮"
-                    }
-                    showResult(UiKit.Tone.OK, "${actionName}指令已下发", sub)
+                    showResult(UiKit.Tone.OK, "${actionName}指令已下发")
                 }
             } else {
                 BindStore.update(this, widgetId) {
@@ -280,12 +274,7 @@ class PowerMenuActivity : Activity() {
                 }
                 UuAssistWidget.refreshAll(this)
                 handler.post {
-                    val sub = if (b.host == "192.168.0.105" || b.label == "105") {
-                        "105 还没装电源服务；要在电脑上装一次才能关机/重启"
-                    } else {
-                        "检查电脑是否开着、IP 是否正确、电源服务是否在跑"
-                    }
-                    showResult(UiKit.Tone.ERROR, "没连上 ${b.label} 的电源服务", sub)
+                    showResult(UiKit.Tone.ERROR, "没连上 ${b.label} 的电源服务")
                 }
             }
         }
@@ -296,8 +285,7 @@ class PowerMenuActivity : Activity() {
         if (mac.isNullOrBlank()) {
             showResult(
                 UiKit.Tone.ERROR,
-                "还不知道 ${b.label} 的网卡地址",
-                "电脑开着时点一次方块会自动取；或先在电脑上装一次电源服务"
+                "还不知道 ${b.label} 的网卡地址"
             )
             return
         }
@@ -314,14 +302,8 @@ class PowerMenuActivity : Activity() {
             it.failStreak = 0
         }
         UuAssistWidget.refreshAll(this)
-        card?.let {
-            UiKit.notice(
-                it, UiKit.Tone.PROGRESS,
-                "正在唤醒 ${b.label}",
-                "已经发出网络唤醒包，等电脑自己起来"
-            )
-        }
-        UiKit.fitDialog(this, dialog)
+        prepareToastMode()
+        UiKit.capsuleToast(this, "正在唤醒 ${b.label}…", UiKit.Tone.PROGRESS)
         ProbeService.requestProbe(this, 5_000)
 
         pool.execute {
@@ -337,28 +319,39 @@ class PowerMenuActivity : Activity() {
             }
             handler.post {
                 if (ok) {
-                    showResult(
-                        UiKit.Tone.OK,
-                        "唤醒包已发出",
-                        "电脑启动后，这个方块会自己变亮"
-                    )
+                    showResult(UiKit.Tone.OK, "唤醒包已发出")
                 } else {
-                    showResult(
-                        UiKit.Tone.ERROR,
-                        "唤醒包发送失败",
-                        "检查手机和电脑是否在同一个 Wi-Fi，或电脑是否开了网络唤醒"
-                    )
+                    showResult(UiKit.Tone.ERROR, "唤醒包发送失败")
                 }
             }
         }
     }
 
-    private fun showResult(tone: UiKit.Tone, title: String, sub: String) {
+    /** 电源动作一开始，就把居中菜单收掉，改走底部小胶囊；桌面触摸直接穿透 */
+    private fun prepareToastMode() {
+        if (toastMode) return
+        toastMode = true
+        dialog?.setOnDismissListener(null)
+        runCatching { dialog?.dismiss() }
+        dialog = null
+        runCatching {
+            window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+            // 把整块透明 Activity 缩到 1×1，桌面上只剩底部那颗小胶囊；
+            // 这样弹提示的 3 秒里，桌面图标和滑动都照常能点。
+            window.setLayout(1, 1)
+            val lp = window.attributes
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.x = 0
+            lp.y = 0
+            window.attributes = lp
+        }
+    }
+
+    private fun showResult(tone: UiKit.Tone, text: String) {
         if (isFinishing || isDestroyed) return
-        val c = card ?: return
-        UiKit.notice(c, tone, title, sub)
-        UiKit.fitDialog(this, dialog)
-        UiKit.autoFade(dialog, c, 2_500, 500) { finish() }
+        prepareToastMode()
+        UiKit.capsuleToast(this, text, tone)
+        handler.postDelayed({ finish() }, 80)
     }
 
     // ---------------- 网络 ----------------

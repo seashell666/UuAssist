@@ -371,14 +371,16 @@ object BindStore {
             }
         } else {
             b.failStreak += 1
-            // 关机：确认离线了，"…"可以收掉
-            if (b.busy == Binding.BUSY_OFF && b.failStreak >= 2) b.busy = ""
+            // 关机：确认离线了，"…"可以收掉；但至少等过那 5 秒关机缓冲，
+            // 免得电脑还在执行关机、网络先掉，就过早画成黑底灰叉
+            if (b.busy == Binding.BUSY_OFF && b.failStreak >= 2 &&
+                now - b.busyAt >= Binding.BUSY_MIN_SETTLE_MS) b.busy = ""
         }
-        // 兜底：任何进行中超过 150 秒都没结果，收掉，并把旧的开机态翻成关机，
-        // 避免锁屏再亮时按旧 state 画成黄色（关机确认慢/探测服务被杀时尤其重要）。
+        // 兜底：任何进行中超过 150 秒都没结果，收掉，并落成"不知道"，
+        // 不拿超时冒充关机（真关机要等两次局域网探测都失败才敢画黑底灰叉）。
         if (b.busy.isNotBlank() && now - b.busyAt > Binding.BUSY_TIMEOUT_MS) {
             b.busy = ""
-            if (b.state == Binding.STATE_ON) b.state = Binding.STATE_OFF
+            b.state = Binding.STATE_UNKNOWN
         }
         applyEffective(b, now)
         root.put(widgetId.toString(), toJson(b))

@@ -34,12 +34,13 @@ class UuAssistWidget : AppWidgetProvider() {
         private const val TARGET_PKG = "com.netease.uuremote"
         private const val OFF_FG = 0xFF6A6079.toInt()
         private const val STALE_OFF_FG = 0x996A6079.toInt()
-        private const val OFF_GLYPH = 0xFFD2505C.toInt()
-        private const val STALE_OFF_GLYPH = 0x99D2505C.toInt()
-        private const val ON_FG = 0xFFFFFFFF.toInt()
+        // 确认关机后，回到之前那套黑底灰字灰叉；用户说这个才够醒目
+        private const val DARK_OFF_FG = 0xFFC9C9CE.toInt()
+        private const val DARK_STALE_OFF_FG = 0x80C9C9CE.toInt()
+        private const val DARK_RING_OFF = 0x22FFFFFF
+        private const val DARK_RING_STALE = 0x14FFFFFF
         private const val STALE_ON_FG = 0xCCFFFFFF.toInt()
         private const val RING_OFF = 0xFFE9DFF7.toInt()
-        private const val RING_STALE = 0x99E9DFF7.toInt()
         private const val RING_BUSY = 0xFF8B76D9.toInt()
         private const val PURPLE_DEEP = 0xFF6E58BE.toInt()
         private const val STALE_PURPLE = 0x996E58BE.toInt()
@@ -121,13 +122,13 @@ class UuAssistWidget : AppWidgetProvider() {
                 views.setTextColor(R.id.widget_lbl, OFF_FG)
             }
             busyPending -> {
-                // "…" 已经等超时了：绝不再按旧 state 画黄（锁屏亮起最容易被这个坑到）
+                // "…" 等超时了还没拿到确认：显示问号，别假装已经关机
                 views.setInt(R.id.tile_root, "setBackgroundResource", R.drawable.bg_off)
                 views.setImageViewBitmap(R.id.widget_ring, RingBitmap.draw(size, 0f, RING_OFF, RING_OFF))
-                views.setTextViewText(R.id.widget_glyph, "✕")
-                views.setTextColor(R.id.widget_glyph, OFF_GLYPH)
+                views.setTextViewText(R.id.widget_glyph, "?")
+                views.setTextColor(R.id.widget_glyph, if (binding.stale) STALE_PURPLE else PURPLE_DEEP)
                 views.setTextViewText(R.id.widget_lbl, binding.label)
-                views.setTextColor(R.id.widget_lbl, OFF_FG)
+                views.setTextColor(R.id.widget_lbl, if (binding.stale) STALE_OFF_FG else OFF_FG)
             }
             binding.state == Binding.STATE_UNKNOWN -> {
                 // 已绑定但还没确认状态（通常是还没找到电脑 IP）：问号
@@ -150,16 +151,18 @@ class UuAssistWidget : AppWidgetProvider() {
                 views.setTextColor(R.id.widget_lbl, if (binding.stale) STALE_ON_FG else Color.WHITE)
             }
             else -> {
-                // 关着：米白卡片 + 空圈 + 红叉，不再是黑底
-                views.setInt(R.id.tile_root, "setBackgroundResource", R.drawable.bg_off)
+                // 确认关机：回到旧版黑底 + 灰圈 + 灰叉，最醒目
+                views.setInt(R.id.tile_root, "setBackgroundResource", R.drawable.bg_off_dark)
                 views.setImageViewBitmap(
                     R.id.widget_ring,
-                    RingBitmap.draw(size, 0f, if (binding.stale) RING_STALE else RING_OFF, if (binding.stale) RING_STALE else RING_OFF)
+                    RingBitmap.draw(size, 0f,
+                        if (binding.stale) DARK_STALE_OFF_FG else DARK_OFF_FG,
+                        if (binding.stale) DARK_RING_STALE else DARK_RING_OFF)
                 )
                 views.setTextViewText(R.id.widget_glyph, "✕")
-                views.setTextColor(R.id.widget_glyph, if (binding.stale) STALE_OFF_GLYPH else OFF_GLYPH)
+                views.setTextColor(R.id.widget_glyph, if (binding.stale) DARK_STALE_OFF_FG else DARK_OFF_FG)
                 views.setTextViewText(R.id.widget_lbl, binding.label)
-                views.setTextColor(R.id.widget_lbl, if (binding.stale) STALE_OFF_FG else OFF_FG)
+                views.setTextColor(R.id.widget_lbl, if (binding.stale) DARK_STALE_OFF_FG else DARK_OFF_FG)
             }
         }
 
