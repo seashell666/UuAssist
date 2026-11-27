@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- 旧版「添加桌面快捷方式」权限：部分 ROM（含 MIUI）据此默认放开安装快捷方式/固定组件的 app-op -->
+    <uses-permission android:name="com.android.launcher.permission.INSTALL_SHORTCUT" />
+
+    <!-- 局域网探测：连电脑 3389 端口判断开关机 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- 前台服务类型 connectedDevice 的前提权限之一（普通权限，自动授予） -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <queries>
+        <package android:name="com.netease.uuremote" />
+    </queries>
+
+    <application
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:usesCleartextTraffic="true"
+        android:theme="@style/Theme.UuAssist">
+
+        <!--
+            绑定弹窗：由模块钩子在 UU 远程进程里长按设备卡片后拉起。
+            不注册 LAUNCHER 入口，桌面不出现图标；exported=true 仅用于跨进程显式启动，
+            进入后先校验来源 token，不接受外部随意唤起。
+        -->
+        <activity
+            android:name=".BindConfigActivity"
+            android:exported="true"
+            android:theme="@style/Theme.UuAssist.Transparent"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:noHistory="true" />
+
+        <!-- 点组件弹出的电源菜单：进入桌面 / 关机 / 重启 / 网络唤醒 -->
+        <activity
+            android:name=".PowerMenuActivity"
+            android:exported="false"
+            android:theme="@style/Theme.UuAssist.Transparent"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:noHistory="true" />
+
+        <!-- 模块钩子跨进程回写：在线状态、设备信息 -->
+        <receiver
+            android:name=".BridgeReceiver"
+            android:exported="true" />
+
+        <!-- 开机 / 更新后拉起探测服务 -->
+        <receiver
+            android:name=".probe.BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 局域网探测前台服务：不开 UU 也能几秒内跟上电脑开关机 -->
+        <service
+            android:name=".probe.ProbeService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice"
+            android:stopWithTask="false" />
+
+        <!-- 1×1 桌面组件：每个实例绑定一台电脑 -->
+        <receiver
+            android:name=".widget.UuAssistWidget"
+            android:exported="true"
+            android:label="@string/widget_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info" />
+        </receiver>
+
+        <!-- Vector / LSPosed 模块声明：装同一个 APK，在框架里勾选作用域即可 -->
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true" />
+        <meta-data
+            android:name="xposeddescription"
+            android:value="UU 远程助手：长按设备卡片绑定 1×1 桌面组件，局域网实时探测电脑开关机" />
+        <meta-data
+            android:name="xposedminversion"
+            android:value="82" />
+        <meta-data
+            android:name="xposedscope"
+            android:resource="@array/xposed_scope" />
+    </application>
+</manifest>

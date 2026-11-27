@@ -1,0 +1,90 @@
+package com.beike.uuassist.probe
+
+import android.content.Context
+import android.util.Log
+import com.beike.uuassist.BindStore
+import com.beike.uuassist.Binding
+
+/**
+ * 「设备名 → 局域网 IP」的自动发现。
+ *
+ * UU 远程里显示的名字（TOPAZ-107、SHELL-105）是用户起的别名，不是电脑主机名，
+ * 所以不能靠名字解析。按可靠程度依次试：
+ *  1. 绑定时用户填的 IP / 上次探测成功的 IP
+ *  2. UU 远程本地缓存里记的这台设备的局域网 IP（钩子从 UU 进程里读出来回传的）
+ *  3. 名字末尾的数字当 IP 末段（TOPAZ-107 → 192.168.0.107），连得上才算
+ *  4. 上次扫到的主机里，3389 证书主机名跟这台电脑一致的那台（IP 被 DHCP 换了的情况）
+ *  5. 都不行再扫一次整个网段（限频，十分钟最多一次）：
+ *     证书主机名对得上的优先；只剩一台没被别的组件占用的也算它
+ */
+object HostResolver {
+
+    private const val TAG = "UuAssist"
+    const val RESOLVE_MIN_INTERVAL_MS = 60_000L
+    const val SCAN_MIN_INTERVAL_MS = 10 * 60_000L
+
+    private val suffixRegex = Regex("-(\\d{1,3})$")
+
+    /** 返回能连通的 IP；找不到返回 null。会把找到的 IP / 证书名写回绑定。
+     *  [exclude] 是刚刚已经探测失败过的 IP，不再重复试。 */
+    fun resolve(ctx: Context, widgetId: Int, phoneIp: String?, allowScan: Boolean, exclude: String? = null): String? {
+        val b = BindStore.getBinding(ctx, widgetId) ?: return null
+        val base = LanProbe.subnetBase(phoneIp)
+        val now = System.currentTimeMillis()
+        val candidates = LinkedHashSet<String>()
+
+        if (LanProbe.isIpv4(b.host) && b.host != exclude) candidates.add(b.host)
+        BindStore.deviceInfo(ctx, b.deviceName)?.ip?.takeIf { LanProbe.isIpv4(it) && LanProbe.isPrivate(it) }
+            ?.let { candidates.add(it) }
+        if (base != null) {
+            suffixRegex.find(b.deviceName.trim())?.groupValues?.get(1)?.toIntOrNull()
+                ?.takeIf { it in 1..254 }?.let { candidates.add("$base.$it") }
+        }
+        // 证书主机名相同的已知主机（IP 变了的情况）
+        if (b.certCn.isNotBlank()) {
+            BindStore.lanHosts(ctx).filter { it.value.equals(b.certCn, ignoreCase = true) }
+                .forEach { candidates.add(it.key) }
+        }
+
+        for (ip in candidates) {
+            if (LanProbe.probe(ip)) {
+                confirm(ctx, widgetId, ip)
+                return ip
+            }
+        }
+
+        // 已知的都不通，才扫网段
+        if (!allowScan || base == null) return null
+        if (now - b.lastResolveAt < SCAN_MIN_INTERVAL_MS) return null
+        BindStore.update(ctx, widgetId) { it.lastResolveAt = now }
+        Log.i(TAG, "scan subnet $base for ${b.deviceName}")
+        val hosts = LanProbe.scanSubnet(base)
+        if (hosts.isNotEmpty()) BindStore.saveLanHosts(ctx, (BindStore.lanHosts(ctx) + hosts))
+        Log.i(TAG, "scan found ${hosts.entries.joinToString(",") { "${it.key}=${it.value.ifBlank { "?" }}" }}")
+
+        val boundHosts = BindStore.allBindings(ctx).filterKeys { it != widgetId }.values.map { it.host }.toSet()
+        val named = hosts.filter { it.value.isNotBlank() }
+        // 只认"证书主机名对得上"或"名字里带这台电脑名"的；不做"只剩一台就猜它"的兜底 ——
+        // 那会在电脑关机后把网段里别的电脑（比如 192.168.0.27）认成它，组件就误显示开着。
+        val pick = named.entries.firstOrNull { b.certCn.isNotBlank() && it.value.equals(b.certCn, ignoreCase = true) }?.key
+            ?: named.entries.firstOrNull { b.deviceName.contains(it.value, ignoreCase = true) }?.key
+        if (pick != null && pick !in boundHosts) {
+            confirm(ctx, widgetId, pick)
+            return pick
+        }
+        return null
+    }
+
+    /** 记下找到的 IP；3389 证书主机名第一次拿到就存起来，以后 IP 变了靠它找回 */
+    private fun confirm(ctx: Context, widgetId: Int, ip: String) {
+        BindStore.update(ctx, widgetId) { b ->
+            b.host = ip
+            if (b.certCn.isBlank()) b.certCn = LanProbe.readCertCn(ip) ?: ""
+        }
+    }
+
+    fun nameSuffix(name: String): Int? =
+        suffixRegex.find(name.trim())?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 1..254 }
+
+    fun sameHost(a: Binding?, b: Binding?): Boolean = a != null && b != null && a.host.isNotBlank() && a.host == b.host
+}

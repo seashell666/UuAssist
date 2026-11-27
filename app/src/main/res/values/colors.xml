@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 开机/在线：黄色渐变（沿用日刻满档金） -->
+    <color name="on_hi">#FFDE73</color>
+    <color name="on_mid">#F7C325</color>
+    <color name="on_deep">#E0A10C</color>
+    <!-- 关机/离线：深色底 -->
+    <color name="off_bg">#3B3B40</color>
+    <color name="off_fg">#C9C9CE</color>
+    <color name="paper">#FBF8FF</color>
+    <color name="red">#D2505C</color>
+</resources>

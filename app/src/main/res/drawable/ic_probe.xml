@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 通知小图标：一个圆环 + 中心点，对应组件的「圈 + 对勾」 -->
+    <path
+        android:pathData="M12,3 A9,9 0 1,1 12,21 A9,9 0 1,1 12,3 Z M12,6 A6,6 0 1,0 12,18 A6,6 0 1,0 12,6 Z"
+        android:fillColor="#FFFFFFFF" />
+    <path
+        android:pathData="M8.5,12.2 L11,14.7 L15.8,9.6"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+</vector>
