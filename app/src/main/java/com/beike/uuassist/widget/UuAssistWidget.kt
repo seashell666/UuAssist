@@ -100,7 +100,14 @@ class UuAssistWidget : AppWidgetProvider() {
         val size = RingBitmap.defaultSize(context)
         val now = System.currentTimeMillis()
         val busyPending = binding != null && binding.busy.isNotBlank()
-        val busy = busyPending && now - binding!!.busyAt < Binding.BUSY_TIMEOUT_MS
+        val offPending = binding != null && binding.busy == Binding.BUSY_OFF
+        // 关机中，但手机已经离开家里局域网：超过 60 秒还没确认，就画黑底问号，
+        // 表示"指令发出去了/可能发出去了，但没法确认"，不冒充"确认关机"的纯黑叉。
+        val offUnconfirmed = offPending &&
+            (binding!!.stale || !binding.offAcked) &&
+            now - binding.busyAt >= Binding.OFF_UNCONFIRMED_MS
+        val busy = busyPending && !offUnconfirmed &&
+            now - binding!!.busyAt < Binding.busyTimeoutMs(binding.busy)
 
         when {
             binding == null -> {
@@ -120,6 +127,19 @@ class UuAssistWidget : AppWidgetProvider() {
                 views.setTextColor(R.id.widget_glyph, PURPLE_DEEP)
                 views.setTextViewText(R.id.widget_lbl, binding.label)
                 views.setTextColor(R.id.widget_lbl, OFF_FG)
+            }
+            offUnconfirmed -> {
+                // 关机指令发出去了（或可能发出去了），但人已离开家、一直没信号：
+                // 黑底灰问号，表示"未确认"，不是"确认关机"的纯黑叉。
+                views.setInt(R.id.tile_root, "setBackgroundResource", R.drawable.bg_off_dark)
+                views.setImageViewBitmap(
+                    R.id.widget_ring,
+                    RingBitmap.draw(size, 0f, DARK_STALE_OFF_FG, DARK_RING_STALE)
+                )
+                views.setTextViewText(R.id.widget_glyph, "?")
+                views.setTextColor(R.id.widget_glyph, DARK_STALE_OFF_FG)
+                views.setTextViewText(R.id.widget_lbl, binding.label)
+                views.setTextColor(R.id.widget_lbl, DARK_STALE_OFF_FG)
             }
             busyPending -> {
                 // "…" 等超时了还没拿到确认：显示问号，别假装已经关机

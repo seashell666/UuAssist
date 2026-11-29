@@ -102,11 +102,22 @@ class PowerMenuActivity : Activity() {
         }
         binding = b
         val now = System.currentTimeMillis()
-        val busy = b.busy.isNotBlank() && now - b.busyAt < Binding.BUSY_TIMEOUT_MS
+        val offPending = b.busy == Binding.BUSY_OFF
+        // 关机中，但手机已经离开家里局域网，超过 60 秒还没确认：显示"未确认"，不锁成永远正在关机。
+        val offUnconfirmed = offPending && b.stale &&
+            now - b.busyAt >= Binding.OFF_UNCONFIRMED_MS
+        // 关机挂起期间一直锁住电源动作，直到探测确认离线/在线；重启/唤醒沿用 150 秒。
+        val busy = offPending ||
+            (b.busy.isNotBlank() && now - b.busyAt < Binding.BUSY_TIMEOUT_MS)
         val isOn = b.state == Binding.STATE_ON && !b.stale
+        val note = b.notice
 
         val status = when {
+            offPending && !b.offAcked -> "关机指令未确认"
+            offPending && offUnconfirmed -> "已发关机，未确认"
+            offPending -> "正在关机，等确认"
             busy -> "正在执行…"
+            b.state == Binding.STATE_ON && note.isNotBlank() -> "电脑开着 · $note"
             b.state == Binding.STATE_ON && b.stale -> "电脑开着（上次看到）"
             b.state == Binding.STATE_ON -> "电脑开着"
             b.state == Binding.STATE_OFF && b.stale -> "电脑关着（上次看到）"
@@ -115,7 +126,7 @@ class PowerMenuActivity : Activity() {
         }
         val hostText = if (b.host.isBlank()) "IP 待识别" else b.host
         val statusColor = when {
-            busy -> UiKit.PURPLE_DEEP
+            offPending || busy -> UiKit.PURPLE_DEEP
             isOn -> UiKit.GREEN
             b.state == Binding.STATE_OFF -> UiKit.RED_DK
             else -> UiKit.INK3
@@ -203,6 +214,10 @@ class PowerMenuActivity : Activity() {
         dialog = UiKit.showDialog(this, content).also { d ->
             d.setOnDismissListener { finish() }
         }
+        // "上次关机没成功"只提示这一次，别每次打开菜单都挂着一句旧话。
+        if (note.isNotBlank()) {
+            BindStore.update(this, widgetId) { it.notice = "" }
+        }
 
         // 电脑开着时顺手把 MAC 缓存下来，等它关机后才能被唤醒（后台，不挡界面）
         if (isOn && macOf(this, b.deviceName).isNullOrBlank()) {
@@ -231,6 +246,8 @@ class PowerMenuActivity : Activity() {
             it.busy = action
             it.busyAt = System.currentTimeMillis()
             it.failStreak = 0
+            it.offAcked = false
+            it.notice = ""
         }
         UuAssistWidget.refreshAll(this)
         prepareToastMode()
@@ -258,6 +275,7 @@ class PowerMenuActivity : Activity() {
                     it.busy = action
                     it.busyAt = System.currentTimeMillis()
                     it.failStreak = 0
+                    it.offAcked = action == Binding.BUSY_OFF
                 }
                 UuAssistWidget.refreshAll(this)
                 ProbeService.requestProbe(this, 3_000)
@@ -265,16 +283,35 @@ class PowerMenuActivity : Activity() {
                     showResult(UiKit.Tone.OK, "${actionName}指令已下发")
                 }
             } else {
-                BindStore.update(this, widgetId) {
-                    it.state = prevState
-                    it.stale = prevStale
-                    it.busy = prevBusy
-                    it.busyAt = prevBusyAt
-                    it.failStreak = prevFail
-                }
-                UuAssistWidget.refreshAll(this)
-                handler.post {
-                    showResult(UiKit.Tone.ERROR, "没连上 ${b.label} 的电源服务")
+                if (action == Binding.BUSY_OFF) {
+                    // 关机请求没送达/没回包，人可能已经在路上：
+                    // 不能退回金色假装"电脑还开着"，保持"关机未确认"，让人回家后靠探测收尾。
+                    BindStore.update(this, widgetId) {
+                        it.state = Binding.STATE_OFF
+                        it.stale = false
+                        it.busy = Binding.BUSY_OFF
+                        it.failStreak = 0
+                        it.offAcked = false
+                        it.notice = ""
+                    }
+                    UuAssistWidget.refreshAll(this)
+                    handler.post {
+                        showResult(UiKit.Tone.ERROR, "没连上 ${b.label} 的电源服务，关机未确认")
+                    }
+                } else {
+                    BindStore.update(this, widgetId) {
+                        it.state = prevState
+                        it.stale = prevStale
+                        it.busy = prevBusy
+                        it.busyAt = prevBusyAt
+                        it.failStreak = prevFail
+                        it.offAcked = false
+                        it.notice = ""
+                    }
+                    UuAssistWidget.refreshAll(this)
+                    handler.post {
+                        showResult(UiKit.Tone.ERROR, "没连上 ${b.label} 的电源服务")
+                    }
                 }
             }
         }
@@ -300,6 +337,8 @@ class PowerMenuActivity : Activity() {
             it.busy = Binding.BUSY_WAKE
             it.busyAt = System.currentTimeMillis()
             it.failStreak = 0
+            it.offAcked = false
+            it.notice = ""
         }
         UuAssistWidget.refreshAll(this)
         prepareToastMode()

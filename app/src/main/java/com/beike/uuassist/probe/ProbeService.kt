@@ -52,6 +52,8 @@ class ProbeService : Service() {
         private const val EXTRA_DELAY_MS = "probe_delay_ms"
         const val INTERVAL_SCREEN_ON = 3_000L
         const val INTERVAL_SCREEN_OFF = 30_000L
+        /** 没有局域网时也要隔一会儿重画组件，让"关机中"到"未确认"的时间门槛能自己走到 */
+        private const val NO_NETWORK_REFRESH_MS = 15_000L
         private const val TARGET_PKG = "com.netease.uuremote"
 
         /** 本进程里服务是否活着。开机后 MIUI 常把「后台起前台服务」拦掉，
@@ -114,6 +116,7 @@ class ProbeService : Service() {
     private val probePool = Executors.newFixedThreadPool(4) { r -> Thread(r, "uu-probe").apply { isDaemon = true } }
     private var screenOn = true
     private var receiversRegistered = false
+    private var lastNoNetworkRefreshAt = 0L
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -258,7 +261,13 @@ class ProbeService : Service() {
 
     private fun markNoNetwork() {
         val changed = BindStore.setStale(this, true)
-        if (changed.isNotEmpty()) UuAssistWidget.refreshAll(this)
+        val now = System.currentTimeMillis()
+        // 没有局域网时不会再走 applyLan，组件只能靠这里定时重画：
+        // 关机中超过 60 秒要能从"…"走到"黑底问号（未确认）"。
+        if (changed.isNotEmpty() || now - lastNoNetworkRefreshAt >= NO_NETWORK_REFRESH_MS) {
+            lastNoNetworkRefreshAt = now
+            UuAssistWidget.refreshAll(this)
+        }
     }
 
     /**

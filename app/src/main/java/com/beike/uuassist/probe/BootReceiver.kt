@@ -19,8 +19,11 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         logBoot(context, "recv ${intent.action}")
         when (intent.action) {
-            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED, Intent.ACTION_LOCKED_BOOT_COMPLETED ->
+            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED, Intent.ACTION_LOCKED_BOOT_COMPLETED -> {
+                // 覆盖安装后系统常把旧进程杀掉；先把 root 看门狗重新装一遍，再拉起服务
+                RootKeeper.applyAsync(context)
                 ProbeService.ensureStarted(context)
+            }
         }
     }
 

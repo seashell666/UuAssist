@@ -19,6 +19,8 @@ import org.json.JSONObject
  * @param lastResolveAt 上一次自动找 IP 的时间（限频用）
  * @param busy 正在执行的电源动作："off" / "reboot" / "wake"；空表示没有进行中的动作
  * @param busyAt 动作下发时间，用于超时和"进行中"渲染
+ * @param offAcked 关机时电脑电源服务是否回了"收到"；没回也不代表没执行，只代表没确认
+ * @param notice 上一次电源动作留下的短提示（比如"上次关机没成功"），下次打开菜单时显示
  */
 data class Binding(
     val deviceName: String,
@@ -34,7 +36,9 @@ data class Binding(
     var failStreak: Int = 0,
     var lastResolveAt: Long = 0L,
     var busy: String = "",
-    var busyAt: Long = 0L
+    var busyAt: Long = 0L,
+    var offAcked: Boolean = false,
+    var notice: String = ""
 ) {
     /** 兼容旧字段：0.2.0 只有 online 布尔值 */
     var online: Boolean
@@ -50,10 +54,29 @@ data class Binding(
         const val BUSY_REBOOT = "reboot"
         const val BUSY_WAKE = "wake"
 
-        /** 超过这个时间还没结果，就不再画"…"，回到真实状态 */
+        /** 重启/唤醒超过这个时间还没结果，就不再画"…"，回到真实状态 */
         const val BUSY_TIMEOUT_MS = 150_000L
+        /**
+         * 关机挂起时"…"的显示上限：关机本身可能比重启慢很多，
+         * 到点只显示问号，绝不再把状态翻回开机。
+         */
+        const val BUSY_OFF_TIMEOUT_MS = 450_000L
         /** 关机/重启后至少等这么久才允许用"探测到在线"推翻进行中（避开那 5 秒缓冲） */
         const val BUSY_MIN_SETTLE_MS = 15_000L
+        /**
+         * 关机指令发出后，人在路上、手机已经连不到家里局域网：
+         * 超过这段时间还没法确认，就显示"未确认"，不冒充纯黑。
+         */
+        const val OFF_UNCONFIRMED_MS = 60_000L
+        /**
+         * 人回到家、手机重新连上局域网后，如果电脑还一直"在线"，
+         * 等这么久再判定"关机没成功"并回到金色，避免关机慢的电脑被误报。
+         */
+        const val OFF_HOME_ONLINE_SETTLE_MS = 120_000L
+
+        /** 按动作类型取等待上限：关机单独用更长的窗口。 */
+        fun busyTimeoutMs(busy: String): Long =
+            if (busy == BUSY_OFF) BUSY_OFF_TIMEOUT_MS else BUSY_TIMEOUT_MS
     }
 }
 
@@ -144,7 +167,9 @@ object BindStore {
             failStreak = o.optInt("failStreak", 0),
             lastResolveAt = o.optLong("lastResolveAt", 0L),
             busy = o.optString("busy", ""),
-            busyAt = o.optLong("busyAt", 0L)
+            busyAt = o.optLong("busyAt", 0L),
+            offAcked = o.optBoolean("offAcked", false),
+            notice = o.optString("notice", "")
         )
     }
 
@@ -163,6 +188,8 @@ object BindStore {
         put("lastResolveAt", b.lastResolveAt)
         put("busy", b.busy)
         put("busyAt", b.busyAt)
+        put("offAcked", b.offAcked)
+        if (b.notice.isNotBlank()) put("notice", b.notice)
     }
 
     // ---------- 已落桌的组件绑定 ----------
@@ -365,20 +392,36 @@ object BindStore {
             when (b.busy) {
                 // 唤醒：一探测到在线就结束"…"
                 Binding.BUSY_WAKE -> b.busy = ""
-                // 关机/重启：至少等过那 5 秒缓冲，再允许用"在线"推翻"…"
-                Binding.BUSY_OFF, Binding.BUSY_REBOOT ->
+                // 重启：至少等过那 5 秒缓冲，再允许用"在线"推翻"…"
+                Binding.BUSY_REBOOT ->
                     if (now - b.busyAt >= Binding.BUSY_MIN_SETTLE_MS) b.busy = ""
+                // 关机：端口有回应（含"拒绝连接"）不代表还开着，继续等；
+                // 但人回到家、电脑过了合理关机时间还在线，说明关机没成功，不能永远锁着。
+                Binding.BUSY_OFF -> {
+                    if (now - b.busyAt >= Binding.OFF_HOME_ONLINE_SETTLE_MS) {
+                        val acked = b.offAcked
+                        b.busy = ""
+                        b.offAcked = false
+                        b.notice = if (acked) "上次关机没成功" else "上次关机没发出去"
+                        b.state = Binding.STATE_ON
+                    }
+                }
             }
         } else {
             b.failStreak += 1
             // 关机：确认离线了，"…"可以收掉；但至少等过那 5 秒关机缓冲，
             // 免得电脑还在执行关机、网络先掉，就过早画成黑底灰叉
             if (b.busy == Binding.BUSY_OFF && b.failStreak >= 2 &&
-                now - b.busyAt >= Binding.BUSY_MIN_SETTLE_MS) b.busy = ""
+                now - b.busyAt >= Binding.BUSY_MIN_SETTLE_MS) {
+                b.busy = ""
+                b.offAcked = false
+                b.notice = ""
+            }
         }
-        // 兜底：任何进行中超过 150 秒都没结果，收掉，并落成"不知道"，
-        // 不拿超时冒充关机（真关机要等两次局域网探测都失败才敢画黑底灰叉）。
-        if (b.busy.isNotBlank() && now - b.busyAt > Binding.BUSY_TIMEOUT_MS) {
+        // 兜底：重启/唤醒超时收掉，落成"不知道"；关机不靠超时收掉，
+        // 只让组件在 450 秒后显示问号，等真正离线后再变黑。
+        if (b.busy.isNotBlank() && b.busy != Binding.BUSY_OFF &&
+            now - b.busyAt > Binding.busyTimeoutMs(b.busy)) {
             b.busy = ""
             b.state = Binding.STATE_UNKNOWN
         }
@@ -446,7 +489,7 @@ object BindStore {
     fun applyEffective(b: Binding, now: Long): Boolean {
         val lanFresh = b.lanAt > 0 && now - b.lanAt < LAN_FRESH_MS
         val uuFresh = b.uuAt > 0 && now - b.uuAt < UU_FRESH_MS
-        val newState: String
+        var newState: String
         val newStale: Boolean
         when {
             lanFresh && b.lanOnline -> { newState = Binding.STATE_ON; newStale = false }
@@ -456,6 +499,11 @@ object BindStore {
             uuFresh -> { newState = if (b.uuOnline) Binding.STATE_ON else Binding.STATE_OFF; newStale = false }
             lanFresh -> { newState = b.state; newStale = false }
             else -> { newState = b.state; newStale = true }
+        }
+        // 关机挂起期间，任何来源说"在线"都不算数：端口会先于电源关闭，
+        // 只有 applyLan 的两次完全无回应才能结束这个挂起。
+        if (b.busy == Binding.BUSY_OFF && newState == Binding.STATE_ON) {
+            newState = Binding.STATE_OFF
         }
         val changed = newState != b.state
         b.state = newState
