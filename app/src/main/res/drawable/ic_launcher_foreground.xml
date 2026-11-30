@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 严格复用 UU 远程 4.49 原版图标前景矢量：324×324 画布、0.57 缩放、69.66 位移，仅把蓝色系换成红色系。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="324"
+    android:viewportHeight="324">
+    <group
+        android:scaleX="0.57"
+        android:scaleY="0.57"
+        android:translateX="69.66"
+        android:translateY="69.66">
+        <clip-path android:pathData="M0,0h324v324h-324z" />
+
+        <path
+            android:fillColor="#FFE01B24"
+            android:pathData="M158.87,265.67L179.19,285.98C183.57,290.37 191,288.97 193.49,283.28L220.75,220.75L153.88,249.88L153.74,252.06C153.41,257.12 155.28,262.09 158.87,265.67Z" />
+
+        <path
+            android:pathData="M135.25,258.01L153.89,249.88L159.8,159.81L45.74,167.29C35.98,167.93 31.84,180.02 39.16,186.51L116.54,255.06C121.67,259.6 128.97,260.75 135.25,258.01Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="35.35"
+                    android:startY="177.19"
+                    android:endX="235.48"
+                    android:endY="177.19">
+                    <item android:color="#FFFF7A72" android:offset="0" />
+                    <item android:color="#FFF95A50" android:offset="1" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <path
+            android:pathData="M135.25,258.01L153.89,249.88L159.8,159.81L45.74,167.29C35.98,167.93 31.84,180.02 39.16,186.51L116.54,255.06C121.67,259.6 128.97,260.75 135.25,258.01Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="35.35"
+                    android:startY="177.19"
+                    android:endX="235.48"
+                    android:endY="177.19">
+                    <item android:color="#FFFF7A72" android:offset="0" />
+                    <item android:color="#FFF95A50" android:offset="1" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <path
+            android:fillColor="#FFE01B24"
+            android:pathData="M258,135.25L249.88,153.89L159.8,159.8L167.29,45.74C167.93,35.98 180.02,31.84 186.51,39.16L255.05,116.54C259.58,121.67 260.74,128.97 258,135.25Z" />
+
+        <path
+            android:fillColor="#FFF95A50"
+            android:pathData="M285.98,179.19L265.66,158.87C262.08,155.29 257.12,153.42 252.05,153.75L249.88,153.9L220.74,220.75L283.27,193.49C288.96,191 290.38,183.57 285.98,179.19Z" />
+
+        <path
+            android:fillColor="#FFA51212"
+            android:pathData="M153.88,249.88L220.74,220.75L159.8,159.81L153.88,249.88Z" />
+
+        <path
+            android:fillColor="#FFA51212"
+            android:pathData="M249.88,153.88L220.74,220.74L159.8,159.8L249.88,153.88Z" />
+    </group>
+</vector>
