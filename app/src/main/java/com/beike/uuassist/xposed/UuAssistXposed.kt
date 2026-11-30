@@ -228,9 +228,18 @@ class UuAssistXposed : IXposedHookLoadPackage {
             return
         }
 
-        // 按手指落点认卡片：坐标发给助手进程里的无障碍服务，它去读 UU 无障碍节点树，
-        // 返回落点所在的电脑名；认不出就带候选列表让用户点，绝不默认抓第一台。
+        // 按手指落点认卡片：先在 UU 进程里直接用 Compose 语义树算落点（不依赖无障碍开关），
+        // 认出来了就直接进绑定窗；认不出再把坐标发给助手进程里的无障碍服务兜底。
         log("long-press at ${x.toInt()},${y.toInt()}: states=${states.keys.joinToString(",")}")
+        val localHit = runCatching { deviceAt(activity, x, y, semanticOnly = true) }.getOrElse {
+            log("local hit err: ${it.message}")
+            null
+        }
+        log("local hit: ${localHit ?: "-"}")
+        if (localHit != null && localHit in states) {
+            startBind(activity, localHit, states)
+            return
+        }
         val hitIntent = Intent(BridgeReceiver.ACTION_HIT_TEST).apply {
             setClassName(SELF_PKG, BRIDGE_RECEIVER)
             putExtra(BindStore.EXTRA_X, x.toInt())
@@ -282,14 +291,15 @@ class UuAssistXposed : IXposedHookLoadPackage {
      * 先找包含落点的节点；没有就找同一行里纵向最近、横向覆盖的那个。
      * 返回 null 表示认不出来（调用方会弹「你按的是哪台」）。
      */
-    private fun deviceAt(activity: Activity, x: Float, y: Float): String? {
+    private fun deviceAt(activity: Activity, x: Float, y: Float, semanticOnly: Boolean = false): String? {
         val root = activity.window?.decorView ?: return null
         val cv = findComposeView(root) ?: return null
         val cands = ArrayList<Pair<String, Rect>>()
 
         // 首选 AccessibilityNodeInfo（真实的屏幕矩形，最准）；
         // 取不到再退回 Compose 语义树（老版本/无障碍没开时兜底）。
-        val a11y = runCatching { a11yTexts(cv) }.getOrElse {
+        // semanticOnly 时不碰无障碍树：UU 进程里没有无障碍服务，取节点可能卡住。
+        val a11y = if (semanticOnly) emptyList() else runCatching { a11yTexts(cv) }.getOrElse {
             log("A11Y walk err: ${it.message}")
             emptyList()
         }
@@ -320,13 +330,108 @@ class UuAssistXposed : IXposedHookLoadPackage {
         if (hits.isNotEmpty()) return hits.first().first
 
         val limit = activity.resources.displayMetrics.heightPixels / 8
-        val hMargin = activity.resources.displayMetrics.widthPixels / 5
+        val hMargin = activity.resources.displayMetrics.widthPixels
         val near = cands.filter {
             val cy = (it.second.top + it.second.bottom) / 2
             Math.abs(cy - py) <= limit &&
                 px >= it.second.left - hMargin && px <= it.second.right + hMargin
         }.minByOrNull { Math.abs((it.second.top + it.second.bottom) / 2 - py) }
         return near?.first
+    }
+
+    private fun fieldAny(o: Any?, name: String): java.lang.reflect.Field? {
+        var clazz = o?.javaClass
+        while (clazz != null) {
+            val c = clazz
+            val f = runCatching { c.getDeclaredField(name) }.getOrNull()
+            if (f != null) {
+                f.isAccessible = true
+                return f
+            }
+            clazz = clazz.superclass
+        }
+        return null
+    }
+
+    private fun intAny(o: Any?, name: String): Int? =
+        runCatching { fieldAny(o, name)!!.getInt(o) }.getOrNull()
+
+    private fun longAny(o: Any?, name: String): Long? =
+        runCatching { fieldAny(o, name)!!.getLong(o) }.getOrNull()
+
+    /** 从 SemanticsNode 的 LayoutNode 反推屏幕矩形（4.49 的新字段结构 + 4.39 的老路径） */
+    private fun semanticBounds(node: Any, origin: IntArray): Rect? {
+        log("SEMBOUND enter cls=${node.javaClass.name}")
+        val ln = runCatching {
+            node.javaClass.getDeclaredField("c").apply { isAccessible = true }.get(node)
+        }.getOrNull()
+        if (ln == null) {
+            log("SEMBOUND no-ln")
+            return null
+        }
+        // 文本节点的 LayoutNode 可能是“虚拟节点”，自己没有已放置的 coordinator；
+        // 往上找最近的、有 coordinator 的父节点（就是设备卡片），用卡片矩形做落点判断。
+        var candidate: Any? = ln
+        var climb = 0
+        while (candidate != null && climb < 10) {
+            val ownerLn = candidate
+            val delegate = fieldAny(ownerLn, "layoutDelegate")?.let {
+                runCatching { it.get(ownerLn) }.getOrNull()
+            }
+            val coord = fieldAny(delegate, "q")?.let {
+                runCatching { it.get(delegate) }.getOrNull()
+            } ?: fieldAny(delegate, "p")?.let {
+                runCatching { it.get(delegate) }.getOrNull()
+            } ?: fieldAny(delegate, "f43048q")?.let {
+                runCatching { it.get(delegate) }.getOrNull()
+            }
+            log("SEMBOUND ln=${ownerLn.javaClass.name} delegate=${delegate?.javaClass?.name} coord=${coord?.javaClass?.name}")
+            if (coord != null) {
+                val w = intAny(coord, "f42403a") ?: intAny(coord, "a")
+                val h = intAny(coord, "f42404b") ?: intAny(coord, "b")
+                log("SEMBOUND size w=$w h=$h off=${longAny(coord, "f43092o")} zoff=${longAny(coord, "f43135n")} roff=${longAny(coord, "o")} rn=${longAny(coord, "n")}")
+                if (w != null && h != null && w > 0 && h > 0) {
+                    var px = 0
+                    var py = 0
+                    var cur: Any? = coord
+                    var depth = 0
+                    while (cur != null && depth < 40) {
+                        val off = longAny(cur, "f43092o") ?: longAny(cur, "o")
+                            ?: longAny(cur, "J") ?: longAny(cur, "j")
+                            ?: longAny(cur, "f43135n") ?: longAny(cur, "n")
+                        if (off != null) {
+                            px += (off ushr 32).toInt()
+                            py += off.toInt()
+                        }
+                        cur = runCatching { cur!!.javaClass.getMethod("h").invoke(cur) }.getOrNull()
+                        depth++
+                    }
+                    return Rect(origin[0] + px, origin[1] + py, origin[0] + px + w, origin[1] + py + h)
+                }
+            }
+            candidate = runCatching {
+                ownerLn.javaClass.getMethod("F").invoke(ownerLn)
+            }.getOrNull()
+            climb++
+        }
+
+        // 4.39.1：LayoutNode.y 就是 NodeCoordinator
+        val oldCoord = runCatching {
+            ln.javaClass.getDeclaredField("y").apply { isAccessible = true }.get(ln)
+        }.getOrNull() ?: return null
+        val pos = runCatching { oldCoord.javaClass.getMethod("l").invoke(oldCoord) as Long }.getOrNull()
+        val size = runCatching { oldCoord.javaClass.getMethod("C0").invoke(oldCoord) as Long }.getOrNull()
+        if (pos != null && size != null) {
+            val px = java.lang.Float.intBitsToFloat((pos ushr 32).toInt())
+            val py = java.lang.Float.intBitsToFloat(pos.toInt())
+            val pw = (size ushr 32).toInt()
+            val ph = size.toInt()
+            if (pw > 0 && ph > 0) {
+                return Rect(origin[0] + px.toInt(), origin[1] + py.toInt(),
+                    origin[0] + px.toInt() + pw, origin[1] + py.toInt() + ph)
+            }
+        }
+        return null
     }
 
     /**
@@ -399,37 +504,98 @@ class UuAssistXposed : IXposedHookLoadPackage {
         )
 
         var dbgBounds = false
+        fun findField(o: Any?, name: String): java.lang.reflect.Field? {
+            var clazz = o?.javaClass
+            while (clazz != null) {
+                val c = clazz
+                val f = runCatching { c.getDeclaredField(name) }.getOrNull()
+                if (f != null) {
+                    f.isAccessible = true
+                    return f
+                }
+                clazz = clazz.superclass
+            }
+            return null
+        }
+        fun intField(o: Any?, name: String): Int? =
+            runCatching { findField(o, name)!!.getInt(o) }.getOrNull()
+        fun longField(o: Any?, name: String): Long? =
+            runCatching { findField(o, name)!!.getLong(o) }.getOrNull()
+        fun unpackIntOffset(v: Long): Pair<Int, Int> = Pair((v ushr 32).toInt(), v.toInt())
+
         fun boundsOf(node: Any): Rect? {
-            // SemanticsNode.c 字段是它对应的 LayoutNode；LayoutNode.y 是布局坐标。
-            // Compose 的 NodeCoordinator 把偏移/尺寸打包成 long：偏移 x/y 各 32 位，
-            // 尺寸 width/height 各 32 位。逐级累加父坐标，得到根坐标系里的位置。
+            // SemanticsNode.c 是它对应的 LayoutNode
+            log("BOUNDS enter cls=${node.javaClass.name}")
             val ln = runCatching {
                 node.javaClass.getDeclaredField("c").apply { isAccessible = true }.get(node)
             }.getOrNull()
-            val coord = runCatching {
-                ln?.javaClass?.getDeclaredField("y")?.apply { isAccessible = true }?.get(ln)
-            }.getOrNull()
-            if (coord == null) return null
+            if (ln == null) {
+                log("BOUNDS no-ln cls=${node.javaClass.name}")
+                return null
+            }
 
-            // LayoutCoordinates.l() 是 positionInRoot（packed Offset），C0() 是尺寸。
-            val pos = runCatching { coord.javaClass.getMethod("l").invoke(coord) as Long }.getOrNull()
-            val posSize = runCatching { coord.javaClass.getMethod("C0").invoke(coord) as Long }.getOrNull()
-            if (pos != null && posSize != null) {
-                val (px, py) = unpackOffset(pos)
-                val (w, h) = unpackSize(posSize)
-                if (w > 0 && h > 0) {
+            // Compose 1.7/4.49：LayoutNode.y 不再直接是 NodeCoordinator，
+            // 坐标对象在 LayoutNode.layoutDelegate.q；位置存 f43092o（相对父节点），
+            // 尺寸存在父类 o1.c0 的 f42403a / f42404b。逐级加上父坐标。
+            val delegate = findField(ln, "layoutDelegate")?.let {
+                runCatching { it.get(ln) }.getOrNull()
+            }
+            val newCoord = findField(delegate, "q") ?: findField(delegate, "f43048q")
+            if (!dbgBounds) {
+                dbgBounds = true
+                log("BOUNDS ln=${ln.javaClass.name} delegate=${delegate?.javaClass?.name} coord=${newCoord?.javaClass?.name}")
+                dumpFields(ln, "LN")
+                dumpFields(delegate, "LD")
+                dumpFields(newCoord, "COORD")
+                log("BOUNDS w=${intField(newCoord, "f42403a")} h=${intField(newCoord, "f42404b")} off=${longField(newCoord, "f43092o")}")
+            }
+            if (newCoord != null) {
+                val w = intField(newCoord, "f42403a")
+                val h = intField(newCoord, "f42404b")
+                if (w != null && h != null && w > 0 && h > 0) {
+                    var px = 0
+                    var py = 0
+                    var cur: Any? = newCoord
+                    var depth = 0
+                    while (cur != null && depth < 40) {
+                        val off = longField(cur, "f43092o")
+                        if (off != null) {
+                            val (ox, oy) = unpackIntOffset(off)
+                            px += ox
+                            py += oy
+                        }
+                        cur = runCatching { cur!!.javaClass.getMethod("h").invoke(cur) }.getOrNull()
+                        depth++
+                    }
                     return Rect(
-                        loc[0] + px.toInt(), loc[1] + py.toInt(),
-                        loc[0] + px.toInt() + w.toInt(), loc[1] + py.toInt() + h.toInt()
+                        loc[0] + px, loc[1] + py,
+                        loc[0] + px + w, loc[1] + py + h
                     )
                 }
             }
 
-            fun longField(o: Any?, name: String): Long? = runCatching {
-                o!!.javaClass.getDeclaredField(name).apply { isAccessible = true }.getLong(o)
+            // 老版本（4.39.1）：LayoutNode.y 是 NodeCoordinator，
+            // 用 l() 取 positionInRoot、C0() 取尺寸（都是 packed 值）。
+            val oldCoord = runCatching {
+                ln.javaClass.getDeclaredField("y").apply { isAccessible = true }.get(ln)
             }.getOrNull()
+            if (oldCoord != null) {
+                val pos = runCatching { oldCoord.javaClass.getMethod("l").invoke(oldCoord) as Long }.getOrNull()
+                val posSize = runCatching { oldCoord.javaClass.getMethod("C0").invoke(oldCoord) as Long }.getOrNull()
+                if (pos != null && posSize != null) {
+                    val (ppx, ppy) = unpackOffset(pos)
+                    val (pw, ph) = unpackSize(posSize)
+                    if (pw > 0 && ph > 0) {
+                        return Rect(
+                            loc[0] + ppx.toInt(), loc[1] + ppy.toInt(),
+                            loc[0] + ppx.toInt() + pw.toInt(), loc[1] + ppy.toInt() + ph.toInt()
+                        )
+                    }
+                }
+            }
 
-            var c: Any? = coord
+            // 最后的旧字段兜底：f24864c 偏移、f25773m 父链、f25783w 尺寸。
+            var c: Any? = oldCoord
             var x = 0f
             var y = 0f
             var depth = 0
@@ -445,7 +611,7 @@ class UuAssistXposed : IXposedHookLoadPackage {
                 }.getOrNull()
                 depth++
             }
-            val size2 = longField(coord, "f25783w") ?: return null
+            val size2 = longField(oldCoord, "f25783w") ?: return null
             val (w, h) = unpackSize(size2)
             if (w <= 0 || h <= 0) return null
             return Rect(
@@ -459,17 +625,11 @@ class UuAssistXposed : IXposedHookLoadPackage {
             seen++
             val texts = ownSemanticTexts(node)
             if (texts.isNotEmpty()) textNodes++
-            val r = boundsOf(node)
+            val r = semanticBounds(node, loc)
             if (r != null) log("SEMRECT d=$depth r=$r texts=${texts.joinToString("|")}")
             if (texts.isNotEmpty()) log("SEMTEXT d=$depth r=$r texts=${texts.joinToString("|")}")
             if (texts.isNotEmpty() && r != null) out.add(texts to r)
-            val children = runCatching {
-                node.javaClass.getMethod(
-                    "g", Boolean::class.javaPrimitiveType,
-                    Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType
-                ).invoke(node, false, false, false) as? List<*>
-            }.getOrNull()
-            children?.forEach { walk(it, depth + 1) }
+            semanticChildren(node).forEach { walk(it, depth + 1) }
         }
         walk(rootNode, 0)
         log("SEM walk seen=$seen textNodes=$textNodes out=${out.size} root=${rootNode.javaClass.name}")
@@ -848,8 +1008,38 @@ class UuAssistXposed : IXposedHookLoadPackage {
         return if (dedupe) out.distinct() else out
     }
 
+    /**
+     * Compose 语义节点的子节点取法随版本变过：
+     * - 4.39.x 是 SemanticsNode.g(boolean,boolean,boolean)
+     * - 4.49.x 改成 SemanticsNode.i(boolean,boolean)
+     * 两个都试，避免 UU 升级后只拿到根节点、解析不出设备。
+     */
+    private fun semanticChildren(node: Any?): List<Any> {
+        node ?: return emptyList()
+        val old = runCatching {
+            node.javaClass.getMethod(
+                "g", Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType
+            ).invoke(node, false, false, false) as? List<*>
+        }.getOrNull()
+        if (old != null) return old.filterNotNull()
+        val new = runCatching {
+            node.javaClass.getMethod(
+                "i", Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType
+            ).invoke(node, false, false) as? List<*>
+        }.getOrNull()
+        return new?.filterNotNull() ?: emptyList()
+    }
+
     private fun isSemWrapper(v: Any): Boolean = runCatching {
-        v.javaClass.methods.any { it.name == "g" && it.parameterTypes.size == 3 && it.parameterTypes.all { t -> t == Boolean::class.javaPrimitiveType } }
+        v.javaClass.methods.any {
+            (it.name == "g" && it.parameterTypes.size == 3 &&
+                it.parameterTypes.all { t -> t == Boolean::class.javaPrimitiveType }) ||
+                (it.name == "i" && it.parameterTypes.size == 2 &&
+                    it.parameterTypes.all { t -> t == Boolean::class.javaPrimitiveType } &&
+                    List::class.java.isAssignableFrom(it.returnType))
+        }
     }.getOrDefault(false)
 
     private fun walkSem(node: Any?, out: MutableList<String>, visited: MutableSet<Any>, depth: Int) {
@@ -877,13 +1067,7 @@ class UuAssistXposed : IXposedHookLoadPackage {
             }
             c = c.superclass
         }
-        runCatching {
-            val ch = node.javaClass.getMethod(
-                "g", Boolean::class.javaPrimitiveType,
-                Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType
-            ).invoke(node, false, false, false)
-            (ch as? List<*>)?.forEach { walkSem(it, out, visited, depth + 1) }
-        }
+        semanticChildren(node).forEach { walkSem(it, out, visited, depth + 1) }
     }
 
     /** 从语义值里剥出字符串：直接 CharSequence、集合、数组，或对象上的 String/CharSequence 字段 */

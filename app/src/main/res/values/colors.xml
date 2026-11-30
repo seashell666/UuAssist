@@ -35,4 +35,7 @@
     <!-- 兼容旧引用：浅色关机甲 -->
     <color name="off_bg">#FBF8FF</color>
     <color name="off_fg">#6A6079</color>
+
+    <!-- 模块图标：白底 + 红色蝴蝶；自适应图标背景 -->
+    <color name="ic_launcher_background">#FFFFFF</color>
 </resources>
