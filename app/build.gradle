@@ -11,8 +11,8 @@ android {
         applicationId "com.beike.uuassist"
         minSdk 26
         targetSdk 34
-        versionCode 15
-        versionName "0.3.12"
+        versionCode 16
+        versionName "0.3.13"
         resourceConfigurations += ['zh']
     }
 
@@ -51,5 +51,3 @@ dependencies {
     // Xposed/Vector API 只在编译期用到，运行期由框架提供（libs 里是自建的最小 stub）
     compileOnly files('libs/xposed-api-stub.jar')
 }
-
-

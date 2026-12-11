@@ -18,15 +18,24 @@ import javax.net.ssl.X509TrustManager
  * 局域网探测：判断「某个 IP 上的电脑现在开没开机」。
  *
  * 不用 ping：Windows 防火墙默认拦 ICMP，TOPAZ-107 就 ping 不通但明明开着。
- * 用 TCP 连 Windows 开机就会监听的端口——3389（远程桌面）优先，备用 135/445/22。
+ * 用 TCP 连电脑开机就会监听的端口：
+ *  1) 8765 —— 本模块自己的电源服务，装了模块的电脑一定有，防火墙也是安装脚本显式放行的，
+ *     不依赖"远程桌面有没有开""文件共享有没有开"，最可靠；
+ *  2) 3389（远程桌面）/ 135 / 445 / 22 —— 系统端口，电源服务没装或没起来时的兜底。
  * 开机：连接成功，或被立刻拒绝（有回应说明机器在）；
  * 关机：所有端口都等不到回应（超时）。
- * 四个端口并行连，最坏 1.5 秒出结果。
+ * 五个端口并行连，最坏 1.5 秒出结果。
  */
 object LanProbe {
 
-    val PORTS = intArrayOf(3389, 135, 445, 22)
+    /** 电源服务端口。只要电脑开着、服务在，这个口就一定有回应，比任何系统端口都稳 */
+    const val POWER_PORT = 8765
+
+    val PORTS = intArrayOf(POWER_PORT, 3389, 135, 445, 22)
     private const val CONNECT_TIMEOUT_MS = 1500
+
+    /** 扫网段时每台试的端口：电源服务优先，3389 只为顺手读证书名 */
+    private val SCAN_PORTS = intArrayOf(POWER_PORT, 3389)
 
     private val probePool: ExecutorService = Executors.newFixedThreadPool(8) { r ->
         Thread(r, "uu-probe").apply { isDaemon = true }
@@ -117,8 +126,9 @@ object LanProbe {
     }
 
     /**
-     * 扫整个网段，找出 3389 开着的电脑（ip → 证书 CN）。只在「已知 IP 连不上」时偶尔跑一次：
-     * 64 线程并发，每台最多等 0.7 秒，整个 /24 大约 3 秒内扫完。
+     * 扫整个网段，找出开着的电脑（ip → 3389 证书里的主机名，读不到就是空串）。
+     * 每台先试电源服务 8765、再试远程桌面 3389：电脑没开远程桌面时，也能靠电源服务认出来。
+     * 只在「已知 IP 连不上」时偶尔跑一次：64 线程并发，每台最多等 0.7 秒，整个 /24 大约 3 秒内扫完。
      */
     fun scanSubnet(base: String, timeoutMs: Int = 700, onHost: ((String) -> Unit)? = null): Map<String, String> {
         val pool: ExecutorService = Executors.newFixedThreadPool(64) { r ->
@@ -129,11 +139,14 @@ object LanProbe {
             val futures = ArrayList<Future<Boolean>>()
             for (i in 1 until 255) {
                 val ip = "$base.$i"
-                futures.add(pool.submit(Callable { connect(ip, 3389, timeoutMs) }))
+                futures.add(pool.submit(Callable {
+                    SCAN_PORTS.any { connect(ip, it, timeoutMs) }
+                }))
             }
             for ((idx, f) in futures.withIndex()) {
                 val ok = try {
-                    f.get((timeoutMs + 2500).toLong(), TimeUnit.MILLISECONDS)
+                    // 每台要多试 SCAN_PORTS 个端口，等待上限跟着放大，别把慢机器提前判死
+                    f.get((timeoutMs.toLong() * SCAN_PORTS.size + 2500), TimeUnit.MILLISECONDS)
                 } catch (e: Exception) {
                     false
                 }

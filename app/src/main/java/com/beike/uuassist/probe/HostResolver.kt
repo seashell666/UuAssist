@@ -11,11 +11,12 @@ import com.beike.uuassist.Binding
  * UU 远程里显示的名字（TOPAZ-107、SHELL-105）是用户起的别名，不是电脑主机名，
  * 所以不能靠名字解析。按可靠程度依次试：
  *  1. 绑定时用户填的 IP / 上次探测成功的 IP
- *  2. UU 远程本地缓存里记的这台设备的局域网 IP（钩子从 UU 进程里读出来回传的）
- *  3. 名字末尾的数字当 IP 末段（TOPAZ-107 → 192.168.0.107），连得上才算
- *  4. 上次扫到的主机里，3389 证书主机名跟这台电脑一致的那台（IP 被 DHCP 换了的情况）
- *  5. 都不行再扫一次整个网段（限频，十分钟最多一次）：
- *     证书主机名对得上的优先；只剩一台没被别的组件占用的也算它
+ *  2. 电脑档案里存的 IP（绑定记录被写坏时，档案这份往往还是对的）
+ *  3. UU 远程本地缓存里记的这台设备的局域网 IP（钩子从 UU 进程里读出来回传的）
+ *  4. 名字末尾的数字当 IP 末段（TOPAZ-107 → 192.168.0.107），连得上才算
+ *  5. 上次扫到的主机里，3389 证书主机名跟这台电脑一致的那台（IP 被 DHCP 换了的情况）
+ *  6. 都不行再扫一次整个网段（限频，十分钟最多一次）：只认证书主机名对得上、
+ *     或扫描结果里主机名带这台电脑名的，不做"只剩一台就猜它"的兜底
  */
 object HostResolver {
 
@@ -34,6 +35,10 @@ object HostResolver {
         val candidates = LinkedHashSet<String>()
 
         if (LanProbe.isIpv4(b.host) && b.host != exclude) candidates.add(b.host)
+        // 电脑档案里存的 IP：绑定记录被写坏（比如手机曾在 172.0.0.x 网段，名字末尾数字被拼成
+        // 172.0.0.105）时，档案里那份往往还是对的，先用它纠回来
+        BindStore.getProfile(ctx, b.deviceName)?.host
+            ?.takeIf { LanProbe.isIpv4(it) && it != exclude }?.let { candidates.add(it) }
         BindStore.deviceInfo(ctx, b.deviceName)?.ip?.takeIf { LanProbe.isIpv4(it) && LanProbe.isPrivate(it) }
             ?.let { candidates.add(it) }
         if (base != null) {
