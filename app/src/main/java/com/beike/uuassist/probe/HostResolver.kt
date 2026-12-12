@@ -28,22 +28,24 @@ object HostResolver {
 
     /** 返回能连通的 IP；找不到返回 null。会把找到的 IP / 证书名写回绑定。
      *  [exclude] 是刚刚已经探测失败过的 IP，不再重复试。 */
-    fun resolve(ctx: Context, widgetId: Int, phoneIp: String?, allowScan: Boolean, exclude: String? = null): String? {
+    fun resolve(ctx: Context, widgetId: Int, phoneIps: List<String>, allowScan: Boolean, exclude: String? = null): String? {
         val b = BindStore.getBinding(ctx, widgetId) ?: return null
-        val base = LanProbe.subnetBase(phoneIp)
+        // 手机可能同时挂着多个 Wi-Fi（双 WLAN 加速、切换残留），每个网段都算候选
+        val bases = phoneIps.mapNotNull { LanProbe.subnetBase(it) }.distinct()
         val now = System.currentTimeMillis()
         val candidates = LinkedHashSet<String>()
 
         if (LanProbe.isIpv4(b.host) && b.host != exclude) candidates.add(b.host)
-        // 电脑档案里存的 IP：绑定记录被写坏（比如手机曾在 172.0.0.x 网段，名字末尾数字被拼成
+        // 电脑档案里存的 IP：绑定记录被写坏（比如手机曾在别的网段，名字末尾数字被拼成
         // 172.0.0.105）时，档案里那份往往还是对的，先用它纠回来
         BindStore.getProfile(ctx, b.deviceName)?.host
             ?.takeIf { LanProbe.isIpv4(it) && it != exclude }?.let { candidates.add(it) }
         BindStore.deviceInfo(ctx, b.deviceName)?.ip?.takeIf { LanProbe.isIpv4(it) && LanProbe.isPrivate(it) }
             ?.let { candidates.add(it) }
-        if (base != null) {
-            suffixRegex.find(b.deviceName.trim())?.groupValues?.get(1)?.toIntOrNull()
-                ?.takeIf { it in 1..254 }?.let { candidates.add("$base.$it") }
+        val suffix = suffixRegex.find(b.deviceName.trim())?.groupValues?.get(1)?.toIntOrNull()
+            ?.takeIf { it in 1..254 }
+        if (suffix != null) {
+            for (base in bases) candidates.add("$base.$suffix")
         }
         // 证书主机名相同的已知主机（IP 变了的情况）
         if (b.certCn.isNotBlank()) {
@@ -58,17 +60,23 @@ object HostResolver {
             }
         }
 
-        // 已知的都不通，才扫网段
-        if (!allowScan || base == null) return null
+        // 已知的都不通，才扫网段（限频，十分钟最多一次；每个网段都扫一遍）
+        if (!allowScan || bases.isEmpty()) return null
         if (now - b.lastResolveAt < SCAN_MIN_INTERVAL_MS) return null
         BindStore.update(ctx, widgetId) { it.lastResolveAt = now }
-        Log.i(TAG, "scan subnet $base for ${b.deviceName}")
-        val hosts = LanProbe.scanSubnet(base)
-        if (hosts.isNotEmpty()) BindStore.saveLanHosts(ctx, (BindStore.lanHosts(ctx) + hosts))
-        Log.i(TAG, "scan found ${hosts.entries.joinToString(",") { "${it.key}=${it.value.ifBlank { "?" }}" }}")
+        val allHosts = LinkedHashMap<String, String>()
+        for (base in bases) {
+            Log.i(TAG, "scan subnet $base for ${b.deviceName}")
+            val hosts = LanProbe.scanSubnet(base)
+            if (hosts.isNotEmpty()) {
+                BindStore.saveLanHosts(ctx, (BindStore.lanHosts(ctx) + hosts))
+                allHosts.putAll(hosts)
+            }
+            Log.i(TAG, "scan found ${hosts.entries.joinToString(",") { "${it.key}=${it.value.ifBlank { "?" }}" }}")
+        }
 
         val boundHosts = BindStore.allBindings(ctx).filterKeys { it != widgetId }.values.map { it.host }.toSet()
-        val named = hosts.filter { it.value.isNotBlank() }
+        val named = allHosts.filter { it.value.isNotBlank() }
         // 只认"证书主机名对得上"或"名字里带这台电脑名"的；不做"只剩一台就猜它"的兜底 ——
         // 那会在电脑关机后把网段里别的电脑（比如 192.168.0.27）认成它，组件就误显示开着。
         val pick = named.entries.firstOrNull { b.certCn.isNotBlank() && it.value.equals(b.certCn, ignoreCase = true) }?.key

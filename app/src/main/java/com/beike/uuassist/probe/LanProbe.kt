@@ -1,5 +1,9 @@
 package com.beike.uuassist.probe
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.NetworkCapabilities
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -123,6 +127,48 @@ object LanProbe {
     fun subnetBase(phoneIp: String?): String? {
         if (phoneIp == null || !isIpv4(phoneIp)) return null
         return phoneIp.substringBeforeLast(".")
+    }
+
+    /**
+     * 手机在 Wi-Fi 上的所有 IPv4 地址（当前活动网络排最前）。
+     *
+     * 不能只取「第一个 Wi-Fi 网络」：Wi-Fi 切换时系统会短暂保留旧的 CONNECTING 网络对象，
+     * 它的 LinkProperties 还停在旧网段（比如连过别的路由器留下的 192.168.1.x）。
+     * 一旦它排在真正连着的网络前面，后面按网段推导的候选 IP 和扫网段都会跑偏，
+     * 电脑明明开着也永远探不到 —— 这就是「方块一直是黑的」的真正原因。
+     *
+     * 绑定对话框、电源菜单、探测服务统一走这里，避免各自取到过期的网段。
+     */
+    fun wifiIps(ctx: Context): List<String> {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        fun isWifi(net: android.net.Network): Boolean =
+            cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        val out = LinkedHashSet<String>()
+        val active = cm.activeNetwork
+        if (active != null && isWifi(active)) collectIpv4(cm.getLinkProperties(active), out)
+        val others = cm.allNetworks
+            .filter { it != active && isWifi(it) }
+            .sortedByDescending { ncScore(cm.getNetworkCapabilities(it)) }
+        for (n in others) collectIpv4(cm.getLinkProperties(n), out)
+        return out.toList()
+    }
+
+    /** 网络可信度：验证过外网 > 声称能上网；把切换残留的旧网络排到后面 */
+    private fun ncScore(nc: NetworkCapabilities?): Int {
+        if (nc == null) return 0
+        var s = 0
+        if (nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) s += 4
+        if (nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) s += 2
+        return s
+    }
+
+    private fun collectIpv4(lp: LinkProperties?, out: MutableSet<String>) {
+        if (lp == null) return
+        for (la in lp.linkAddresses) {
+            val ip = toIp(la.address as? java.net.Inet4Address) ?: continue
+            if (ip.startsWith("127.") || ip.startsWith("169.254.")) continue
+            out.add(ip)
+        }
     }
 
     /**

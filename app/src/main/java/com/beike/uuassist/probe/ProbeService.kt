@@ -34,7 +34,7 @@ import java.util.concurrent.Executors
  * 局域网探测前台服务：不开 UU 远程、不开模块界面，组件也能几秒内跟上电脑开关机。
  *
  * 怎么做到低能耗：
- * - 亮屏时每 3 秒探一次（TCP 连 3389，一两个数据包的事）；灭屏后降到 30 秒一次，
+ * - 亮屏时每 3 秒探一次（TCP 连 8765 电源服务 / 3389，一两个数据包的事）；灭屏后降到 30 秒一次，
  *   系统真睡下去时定时器根本不跑，相当于零消耗；一亮屏立刻探一次，所以看到的就是最新状态。
  * - 电源动作下发后额外插一次 5 秒后的探测，关机/开机结果更快落下来。
  * - 不持任何 wake lock，不刷 GPS、不扫 Wi-Fi。
@@ -240,8 +240,8 @@ class ProbeService : Service() {
 
     private fun onTick() {
         if (!BindStore.hasBindings(this)) { stopSelf(); return }
-        val phoneIp = wifiIp()
-        if (phoneIp == null) {
+        val phoneIps = LanProbe.wifiIps(this)
+        if (phoneIps.isEmpty()) {
             // 不在局域网里：不再探测，组件保留最后一次知道的状态（变暗提示）
             markNoNetwork()
             scheduleNext(INTERVAL_SCREEN_ON)
@@ -250,7 +250,7 @@ class ProbeService : Service() {
         val ctx = this
         executor.execute {
             val changed = HashSet<Int>()
-            runCatching { probeAll(ctx, phoneIp, changed) }
+            runCatching { probeAll(ctx, phoneIps, changed) }
                 .onFailure { Log.w(TAG, "probe err", it) }
             handler.post {
                 if (changed.isNotEmpty()) UuAssistWidget.refreshAll(ctx)
@@ -271,10 +271,10 @@ class ProbeService : Service() {
     }
 
     /**
-     * 多台电脑并行探测（TCP 3389 一把连，最坏 2 秒），连不上的再逐个重新找 IP。
+     * 多台电脑并行探测（TCP 8765/3389 一把连，最坏 2 秒），连不上的再逐个重新找 IP。
      * 找 IP 要扫网段，串行做，避免几台电脑同时扫把路由器打满。
      */
-    private fun probeAll(ctx: Context, phoneIp: String, changed: MutableSet<Int>) {
+    private fun probeAll(ctx: Context, phoneIps: List<String>, changed: MutableSet<Int>) {
         val bindings = BindStore.allBindings(ctx)
         if (bindings.isEmpty()) return
         val futures = bindings.map { (id, b) ->
@@ -295,7 +295,7 @@ class ProbeService : Service() {
         }
         for ((id, b) in misses) {
             // 连不上：先按已知线索重新找 IP，找到且能连上 → 开机；否则记一次失败
-            val resolved = HostResolver.resolve(ctx, id, phoneIp, allowScan = true, exclude = b.host)
+            val resolved = HostResolver.resolve(ctx, id, phoneIps, allowScan = true, exclude = b.host)
             changed += BindStore.applyLan(ctx, id, resolved != null)
         }
     }
@@ -303,18 +303,5 @@ class ProbeService : Service() {
     private fun isWifi(network: Network): Boolean {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         return cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-    }
-
-    /** 手机在 Wi-Fi 上的 IPv4 地址；没有 Wi-Fi 返回 null */
-    private fun wifiIp(): String? {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val wifiNet = cm.allNetworks.firstOrNull { isWifi(it) } ?: return null
-        val lp: LinkProperties = cm.getLinkProperties(wifiNet) ?: return null
-        for (la in lp.linkAddresses) {
-            val ip = LanProbe.toIp(la.address as? java.net.Inet4Address) ?: continue
-            if (ip.startsWith("127.")) continue
-            return ip
-        }
-        return null
     }
 }

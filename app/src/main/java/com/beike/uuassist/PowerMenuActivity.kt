@@ -400,22 +400,11 @@ class PowerMenuActivity : Activity() {
         if (LanProbe.isIpv4(b.host) && LanProbe.isPrivate(b.host)) out.add(b.host)
         BindStore.deviceInfo(this, b.deviceName)?.ip
             ?.takeIf { LanProbe.isIpv4(it) && LanProbe.isPrivate(it) }?.let { out.add(it) }
-        BindStore.deriveHost(b.deviceName, wifiIp()).takeIf { it.isNotBlank() }?.let { out.add(it) }
-        return out.toList()
-    }
-
-    private fun wifiIp(): String? {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
-        val net = cm.allNetworks.firstOrNull {
-            cm.getNetworkCapabilities(it)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
-        } ?: return null
-        val lp = cm.getLinkProperties(net) ?: return null
-        for (la in lp.linkAddresses) {
-            val ip = LanProbe.toIp(la.address as? java.net.Inet4Address) ?: continue
-            if (ip.startsWith("127.")) continue
-            return ip
+        // 手机可能同时挂着多个 Wi-Fi 网段，每个网段都派生一个候选，别只押第一个
+        for (ip in LanProbe.wifiIps(this)) {
+            BindStore.deriveHost(b.deviceName, ip).takeIf { it.isNotBlank() }?.let { out.add(it) }
         }
-        return null
+        return out.toList()
     }
 
     private fun httpPost(host: String, action: String): Pair<Boolean, String> {

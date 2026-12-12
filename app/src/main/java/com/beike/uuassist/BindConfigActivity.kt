@@ -356,17 +356,8 @@ class BindConfigActivity : Activity() {
     }
 
     private fun wifiIp(): String? {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val net = cm.allNetworks.firstOrNull {
-            cm.getNetworkCapabilities(it)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
-        } ?: return null
-        val lp = cm.getLinkProperties(net) ?: return null
-        for (la in lp.linkAddresses) {
-            val ip = LanProbe.toIp(la.address as? java.net.Inet4Address) ?: continue
-            if (ip.startsWith("127.")) continue
-            return ip
-        }
-        return null
+        // 统一走 LanProbe.wifiIps：活动网络优先，避免取到 Wi-Fi 切换残留的旧网段
+        return LanProbe.wifiIps(this).firstOrNull()
     }
 
     override fun onDestroy() {
