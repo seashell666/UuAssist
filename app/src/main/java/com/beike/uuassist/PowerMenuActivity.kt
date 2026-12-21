@@ -49,15 +49,9 @@ class PowerMenuActivity : Activity() {
         const val DEFAULT_PORT = 8765
         const val DEFAULT_TOKEN = "beike-uu-107"
 
-        private fun prefs(ctx: Context) =
-            ctx.getSharedPreferences("uu_assist_prefs", Context.MODE_PRIVATE)
+        fun macOf(ctx: Context, deviceName: String): String? = BindStore.macOf(ctx, deviceName)
 
-        fun macOf(ctx: Context, deviceName: String): String? =
-            prefs(ctx).getString("mac_$deviceName", null)
-
-        fun putMac(ctx: Context, deviceName: String, mac: String) {
-            prefs(ctx).edit().putString("mac_$deviceName", mac).apply()
-        }
+        fun putMac(ctx: Context, deviceName: String, mac: String) = BindStore.putMac(ctx, deviceName, mac)
     }
 
     private data class MenuItem(
@@ -122,6 +116,7 @@ class PowerMenuActivity : Activity() {
             b.state == Binding.STATE_ON -> "电脑开着"
             b.state == Binding.STATE_OFF && b.stale -> "电脑关着（上次看到）"
             b.state == Binding.STATE_OFF -> "电脑关着"
+            b.stale -> "不在家里局域网，看不到状态"
             else -> "还没确认状态"
         }
         val hostText = if (b.host.isBlank()) "IP 待识别" else b.host
@@ -178,7 +173,7 @@ class PowerMenuActivity : Activity() {
             MenuItem(
                 "开机（远程唤醒）", "给电脑发网络唤醒包", "开",
                 UiKit.LILAC, UiKit.PURPLE_DEEP,
-                !busy && !isOn
+                !busy && !isOn && !b.stale
             ) { doWake(b) },
             MenuItem(
                 "关机", "让电脑马上关机", "关",

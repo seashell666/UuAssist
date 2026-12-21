@@ -458,22 +458,37 @@ object BindStore {
         return affected
     }
 
-    /** 手机离开/回到局域网：stale 标记切换，返回受影响的组件 id */
+    /**
+     * 手机不在这些电脑所在的局域网（连了别人家的 Wi-Fi / 走流量 / 没连网）：
+     * 局域网里根本看不到它们，状态只能是「不知道」——不能留着上次的金色或黑色冒充现在，
+     * 也不能把 UU 列表页的旧说法、旧探测结果当作现在还在线。
+     * 返回显示有变化的组件 id。
+     */
     @Synchronized
-    fun setStale(ctx: Context, stale: Boolean): List<Int> {
-        val affected = ArrayList<Int>()
+    fun markAway(ctx: Context, widgetIds: Collection<Int>): List<Int> {
+        if (widgetIds.isEmpty()) return emptyList()
+        val now = System.currentTimeMillis()
         val root = loadRoot(ctx)
-        val keys = root.keys()
+        val affected = ArrayList<Int>()
         var dirty = false
-        while (keys.hasNext()) {
-            val k = keys.next()
+        for (id in widgetIds) {
+            val k = id.toString()
             val o = root.optJSONObject(k) ?: continue
+            val before = Triple(o.optString("state", ""), o.optBoolean("stale", false), o.optString("busy", ""))
             val b = fromJson(o)
-            if (b.stale == stale) continue
-            b.stale = stale
-            root.put(k, toJson(b))
-            affected.add(k.toIntOrNull() ?: continue)
-            dirty = true
+            b.lanOnline = false
+            b.lanAt = 0
+            b.failStreak = 0
+            b.state = Binding.STATE_UNKNOWN
+            b.stale = true
+            applyEffective(b, now)
+            val after = Triple(b.state, b.stale, b.busy)
+            val json = toJson(b)
+            if (json.toString() != o.toString()) {
+                root.put(k, json)
+                dirty = true
+            }
+            if (after != before) affected.add(id)
         }
         if (dirty) saveRoot(ctx, root)
         return affected
@@ -484,7 +499,8 @@ object BindStore {
      * 返回 true 表示 state 变了。
      *
      * 优先级：局域网探测（几秒内、最真实）> UU 列表页正在前台时的说法 > 最后一次知道的状态。
-     * 电脑开着但 3389 被防火墙拦了、UU 又正好开着说在线 → 信 UU（算开机）。
+     * 但「不在电脑所在局域网」时（stale=true 且没有新的探测结果）一律显示「不知道」：
+     * 手机在别人家 Wi-Fi / 走流量，家里电脑开没开根本看不到，不能拿上次的金色或 UU 的旧回写冒充在线。
      */
     fun applyEffective(b: Binding, now: Long): Boolean {
         val lanFresh = b.lanAt > 0 && now - b.lanAt < LAN_FRESH_MS
@@ -492,6 +508,7 @@ object BindStore {
         var newState: String
         val newStale: Boolean
         when {
+            b.stale && !lanFresh -> { newState = Binding.STATE_UNKNOWN; newStale = true }
             lanFresh && b.lanOnline -> { newState = Binding.STATE_ON; newStale = false }
             lanFresh && !b.lanOnline && b.failStreak >= 2 && !(uuFresh && b.uuOnline) -> {
                 newState = Binding.STATE_OFF; newStale = false
@@ -509,6 +526,17 @@ object BindStore {
         b.state = newState
         b.stale = newStale
         return changed
+    }
+
+    // ---------- 电脑网卡地址（唤醒用 + 探测时认人） ----------
+
+    @Synchronized
+    fun macOf(ctx: Context, deviceName: String): String? =
+        prefs(ctx).getString("mac_$deviceName", null)
+
+    @Synchronized
+    fun putMac(ctx: Context, deviceName: String, mac: String) {
+        prefs(ctx).edit().putString("mac_$deviceName", mac).apply()
     }
 
     // ---------- UU 本地缓存里的设备信息 ----------

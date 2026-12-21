@@ -1,9 +1,12 @@
 package com.beike.uuassist.probe
 
 import android.content.Context
+import android.util.Log
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.NetworkCapabilities
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -31,6 +34,8 @@ import javax.net.ssl.X509TrustManager
  * 五个端口并行连，最坏 1.5 秒出结果。
  */
 object LanProbe {
+
+    private const val TAG = "UuAssist"
 
     /** 电源服务端口。只要电脑开着、服务在，这个口就一定有回应，比任何系统端口都稳 */
     const val POWER_PORT = 8765
@@ -130,27 +135,129 @@ object LanProbe {
     }
 
     /**
-     * 手机在 Wi-Fi 上的所有 IPv4 地址（当前活动网络排最前）。
+     * 手机「现在」连着的 Wi-Fi 的 IPv4 地址（活动网络排最前）。
      *
-     * 不能只取「第一个 Wi-Fi 网络」：Wi-Fi 切换时系统会短暂保留旧的 CONNECTING 网络对象，
+     * 不能只取「第一个 Wi-Fi 网络」：Wi-Fi 切换时系统会保留旧的 CONNECTING 网络对象，
      * 它的 LinkProperties 还停在旧网段（比如连过别的路由器留下的 192.168.1.x）。
-     * 一旦它排在真正连着的网络前面，后面按网段推导的候选 IP 和扫网段都会跑偏，
-     * 电脑明明开着也永远探不到 —— 这就是「方块一直是黑的」的真正原因。
+     * 也不能把所有 Wi-Fi 网络都算上：残留的旧网络会让程序以为还连着家里网段，
+     * 于是跑到别人家的网络上按旧网段去探、去扫（0.3.13 之后发现的"在别人家也显示金色"）。
      *
-     * 绑定对话框、电源菜单、探测服务统一走这里，避免各自取到过期的网段。
+     * 以系统当前活动网络为准：活动网络是 Wi-Fi 就只用它的地址，另外只带上真正验证过能上网的
+     * Wi-Fi（双 WLAN 加速）；切换残留的 CONNECTING 旧网络没有 VALIDATED，不再掺进来。
+     * 默认网络不是 Wi-Fi 时（走流量），把还连着的 Wi-Fi 算上——电脑在局域网上仍然连得到。
      */
     fun wifiIps(ctx: Context): List<String> {
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        fun isWifi(net: android.net.Network): Boolean =
-            cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
         val out = LinkedHashSet<String>()
         val active = cm.activeNetwork
-        if (active != null && isWifi(active)) collectIpv4(cm.getLinkProperties(active), out)
-        val others = cm.allNetworks
-            .filter { it != active && isWifi(it) }
-            .sortedByDescending { ncScore(cm.getNetworkCapabilities(it)) }
-        for (n in others) collectIpv4(cm.getLinkProperties(n), out)
+        if (active != null && isWifi(cm, active)) {
+            collectIpv4(cm.getLinkProperties(active), out)
+            cm.allNetworks
+                .filter { it != active && isWifi(cm, it) }
+                .filter { cm.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true }
+                .sortedByDescending { ncScore(cm.getNetworkCapabilities(it)) }
+                .forEach { collectIpv4(cm.getLinkProperties(it), out) }
+        } else {
+            cm.allNetworks
+                .filter { isWifi(cm, it) }
+                .sortedByDescending { ncScore(cm.getNetworkCapabilities(it)) }
+                .forEach { collectIpv4(cm.getLinkProperties(it), out) }
+        }
         return out.toList()
+    }
+
+    private fun isWifi(cm: ConnectivityManager, net: android.net.Network): Boolean =
+        cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+
+    // ---------- ARP 表（判断"这台机器在不在这个局域网"和"这个 IP 是不是它本人"） ----------
+
+    class ArpEntry(val ip: String, val mac: String, val complete: Boolean)
+
+    /**
+     * 读 /proc/net/arp。Android 9 起普通 App 读不到这个文件（SELinux 拦），这里走 root cat；
+     * 没有 root 或读失败就返回空表 —— 调用方退回纯端口探测，不影响原有判断。
+     */
+    fun arpTable(): Map<String, ArpEntry> {
+        val text = readArpText() ?: return emptyMap()
+        val out = HashMap<String, ArpEntry>()
+        for (raw in text.lineSequence()) {
+            val t = raw.trim()
+            if (t.isEmpty() || t.startsWith("IP address")) continue
+            val p = t.split(Regex("\\s+"))
+            if (p.size < 4) continue
+            val ip = p[0]
+            if (!isIpv4(ip)) continue
+            // /proc/net/arp 的 Flags 是 "0x2" 这种带 0x 前缀的写法，toIntOrNull(16) 不认 0x 前缀，得先去掉
+            val flags = p[2].removePrefix("0x").removePrefix("0X").toIntOrNull(16) ?: 0
+            val mac = p[3].lowercase()
+            val complete = (flags and 0x2) != 0 && mac != "00:00:00:00:00:00"
+            out[ip] = ArpEntry(ip, mac, complete)
+        }
+        return out
+    }
+
+    private fun readArpText(): String? {
+        var direct: String? = null
+        runCatching {
+            val f = java.io.File("/proc/net/arp")
+            if (f.canRead()) direct = f.readText()
+        }
+        if (!direct.isNullOrBlank()) return direct
+        return runCatching {
+            val p = ProcessBuilder("su", "-c", "/system/bin/cat /proc/net/arp").redirectErrorStream(false).start()
+            val exited = p.waitFor(3000, TimeUnit.MILLISECONDS)
+            val out = if (exited) p.inputStream.bufferedReader().use { it.readText() } else ""
+            p.destroy()
+            out.takeIf { it.contains("IP address") }
+        }.onFailure { Log.w(TAG, "arp read err: ${it.message}") }.getOrNull()
+    }
+
+    /**
+     * 结合「TCP 端口有没有回应」和「ARP 表里这台 IP 的网卡地址」判断这台电脑在不在开机：
+     * - ARP 表里有完整记录（这台机器就在当前局域网里、能回 ARP）→ 算开机，
+     *   不依赖 8765/3389 这些端口有没有被防火墙挡住（没装电源服务的电脑也能认出来）；
+     * - 知道这台电脑的网卡地址（MAC）但 ARP 对不上 → 这个 IP 现在是别的设备 → 不算；
+     * - ARP 没记录（拿不到 root、或机器不在）→ 退回原来的端口判断。
+     */
+    fun hostAliveWith(ip: String, portOk: Boolean, expectMac: String?, arp: Map<String, ArpEntry>): Boolean {
+        val e = arp[ip]
+        if (e != null && e.complete) {
+            return expectMac.isNullOrBlank() || e.mac.equals(expectMac.trim().lowercase(), true)
+        }
+        return portOk
+    }
+
+    /** 自己探一遍再判（给 HostResolver 的候选试用） */
+    fun hostAlive(ip: String, expectMac: String? = null): Boolean {
+        if (!isIpv4(ip)) return false
+        val portOk = probe(ip)
+        return hostAliveWith(ip, portOk, expectMac, arpTable())
+    }
+
+    /**
+     * 端口全没回应时，主动做一次"新鲜 ARP 确认"，弄清是「电脑开着但端口被防火墙挡了」还是「电脑关了」：
+     * 1) 先删掉这台 IP 的邻居缓存（避免拿关机前缓存的旧 ARP 记录误判开机）；
+     * 2) 发几个 UDP 包逼内核立刻重新发 ARP 请求；
+     * 3) 等 0.6 秒读 /proc/net/arp：完整记录且 MAC 对得上 → 电脑开着；没记录/不完整/MAC 不对 → 不在线。
+     */
+    fun freshArpAlive(ip: String, expectMac: String?): Boolean {
+        if (!isIpv4(ip)) return false
+        runCatching {
+            val p = ProcessBuilder("su", "-c", "/system/bin/ip neigh del $ip dev wlan0").start()
+            p.waitFor(1200, TimeUnit.MILLISECONDS)
+            p.destroy()
+        }
+        runCatching {
+            DatagramSocket().use { s ->
+                val data = byteArrayOf(0)
+                val target = InetSocketAddress(ip, 9)
+                repeat(3) { s.send(DatagramPacket(data, data.size, target)) }
+            }
+        }
+        Thread.sleep(600)
+        val e = arpTable()[ip] ?: return false
+        if (!e.complete) return false
+        return expectMac.isNullOrBlank() || e.mac.equals(expectMac.trim().lowercase(), true)
     }
 
     /** 网络可信度：验证过外网 > 声称能上网；把切换残留的旧网络排到后面 */

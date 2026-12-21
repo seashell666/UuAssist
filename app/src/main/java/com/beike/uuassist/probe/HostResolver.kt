@@ -30,7 +30,9 @@ object HostResolver {
      *  [exclude] 是刚刚已经探测失败过的 IP，不再重复试。 */
     fun resolve(ctx: Context, widgetId: Int, phoneIps: List<String>, allowScan: Boolean, exclude: String? = null): String? {
         val b = BindStore.getBinding(ctx, widgetId) ?: return null
-        // 手机可能同时挂着多个 Wi-Fi（双 WLAN 加速、切换残留），每个网段都算候选
+        // 这台电脑的网卡地址（唤醒时缓存的）：ARP 里对不上就说明这个 IP 是别的设备
+        val expectMac = BindStore.macOf(ctx, b.deviceName)
+        // 手机可能同时挂着多个 Wi-Fi（双 WLAN 加速），每个网段都算候选
         val bases = phoneIps.mapNotNull { LanProbe.subnetBase(it) }.distinct()
         val now = System.currentTimeMillis()
         val candidates = LinkedHashSet<String>()
@@ -45,7 +47,10 @@ object HostResolver {
         val suffix = suffixRegex.find(b.deviceName.trim())?.groupValues?.get(1)?.toIntOrNull()
             ?.takeIf { it in 1..254 }
         if (suffix != null) {
-            for (base in bases) candidates.add("$base.$suffix")
+            for (base in bases) {
+                val ip = "$base.$suffix"
+                if (ip != exclude) candidates.add(ip)
+            }
         }
         // 证书主机名相同的已知主机（IP 变了的情况）
         if (b.certCn.isNotBlank()) {
@@ -54,7 +59,8 @@ object HostResolver {
         }
 
         for (ip in candidates) {
-            if (LanProbe.probe(ip)) {
+            // hostAlive：端口有回应，或 ARP 表里这台 IP 的 MAC 对得上这台电脑（同一局域网里有回应）
+            if (LanProbe.hostAlive(ip, expectMac)) {
                 confirm(ctx, widgetId, ip)
                 return ip
             }
@@ -76,12 +82,27 @@ object HostResolver {
         }
 
         val boundHosts = BindStore.allBindings(ctx).filterKeys { it != widgetId }.values.map { it.host }.toSet()
+
+        // 扫过一遍之后，ARP 表里会有这个网段所有活着的设备。知道电脑的网卡地址就按 MAC 认人：
+        // 哪怕 IP 被 DHCP 换了、电脑没开远程桌面，也能直接认出来
+        if (!expectMac.isNullOrBlank()) {
+            val arp = LanProbe.arpTable()
+            val hit = arp.values.firstOrNull {
+                it.complete && it.mac.equals(expectMac.trim().lowercase(), true) && it.ip !in boundHosts
+            }
+            if (hit != null && bases.contains(LanProbe.subnetBase(hit.ip))) {
+                Log.i(TAG, "scan mac match ${hit.ip} mac=$expectMac for ${b.deviceName}")
+                confirm(ctx, widgetId, hit.ip)
+                return hit.ip
+            }
+        }
+
         val named = allHosts.filter { it.value.isNotBlank() }
         // 只认"证书主机名对得上"或"名字里带这台电脑名"的；不做"只剩一台就猜它"的兜底 ——
         // 那会在电脑关机后把网段里别的电脑（比如 192.168.0.27）认成它，组件就误显示开着。
         val pick = named.entries.firstOrNull { b.certCn.isNotBlank() && it.value.equals(b.certCn, ignoreCase = true) }?.key
             ?: named.entries.firstOrNull { b.deviceName.contains(it.value, ignoreCase = true) }?.key
-        if (pick != null && pick !in boundHosts) {
+        if (pick != null && pick !in boundHosts && LanProbe.hostAlive(pick, expectMac)) {
             confirm(ctx, widgetId, pick)
             return pick
         }

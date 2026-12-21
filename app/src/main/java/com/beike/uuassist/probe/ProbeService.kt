@@ -117,6 +117,7 @@ class ProbeService : Service() {
     private var screenOn = true
     private var receiversRegistered = false
     private var lastNoNetworkRefreshAt = 0L
+    private var lastBusyRefreshAt = 0L
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -133,7 +134,9 @@ class ProbeService : Service() {
         }
 
         override fun onLost(network: Network) {
-            if (isWifi(network)) handler.post { markNoNetwork() }
+            if (isWifi(network)) handler.post {
+                if (LanProbe.wifiIps(this@ProbeService).isEmpty()) markNoNetwork() else scheduleNext(300)
+            }
         }
     }
 
@@ -148,6 +151,9 @@ class ProbeService : Service() {
         startForegroundSafely()
         // 覆盖安装后组件 id 可能被换掉，先把旧记录接到新组件上，再开始探测
         runCatching { UuAssistWidget.adoptOrphans(this) }
+        // 进程被系统杀掉重启后，组件画面上可能还停在旧状态；起来先按本地记录重画一遍，
+        // 不然这一轮探测如果"状态没变化"，组件就永远对不上（比如 105 已经在线、组件还是上次的黑叉）
+        runCatching { UuAssistWidget.refreshAll(this) }
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         screenOn = pm.isInteractive
         registerReceivers()
@@ -242,7 +248,7 @@ class ProbeService : Service() {
         if (!BindStore.hasBindings(this)) { stopSelf(); return }
         val phoneIps = LanProbe.wifiIps(this)
         if (phoneIps.isEmpty()) {
-            // 不在局域网里：不再探测，组件保留最后一次知道的状态（变暗提示）
+            // 没连 Wi-Fi（走流量）：不在家里局域网，全部显示"不知道"，不再探测
             markNoNetwork()
             scheduleNext(INTERVAL_SCREEN_ON)
             return
@@ -253,14 +259,22 @@ class ProbeService : Service() {
             runCatching { probeAll(ctx, phoneIps, changed) }
                 .onFailure { Log.w(TAG, "probe err", it) }
             handler.post {
-                if (changed.isNotEmpty()) UuAssistWidget.refreshAll(ctx)
+                val now = System.currentTimeMillis()
+                // 关机挂起中（… / ?）要靠定时重画让"60 秒没确认 → 黑底问号"自己走到位
+                val busyTick = now - lastBusyRefreshAt >= NO_NETWORK_REFRESH_MS &&
+                    BindStore.allBindings(ctx).values.any { it.busy.isNotBlank() }
+                if (changed.isNotEmpty() || busyTick) {
+                    lastBusyRefreshAt = now
+                    UuAssistWidget.refreshAll(ctx)
+                }
                 scheduleNext(if (screenOn) INTERVAL_SCREEN_ON else INTERVAL_SCREEN_OFF)
             }
         }
     }
 
     private fun markNoNetwork() {
-        val changed = BindStore.setStale(this, true)
+        // 不在局域网里时所有组件都是「不知道」，不是"上次看到的状态"
+        val changed = BindStore.markAway(this, BindStore.allBindings(this).keys)
         val now = System.currentTimeMillis()
         // 没有局域网时不会再走 applyLan，组件只能靠这里定时重画：
         // 关机中超过 60 秒要能从"…"走到"黑底问号（未确认）"。
@@ -273,23 +287,48 @@ class ProbeService : Service() {
     /**
      * 多台电脑并行探测（TCP 8765/3389 一把连，最坏 2 秒），连不上的再逐个重新找 IP。
      * 找 IP 要扫网段，串行做，避免几台电脑同时扫把路由器打满。
+     *
+     * 先分两类：
+     * - 这台电脑的已知地址和手机当前 Wi-Fi 在同一网段 → 在家里局域网，正常探测；
+     * - 不在同一网段（连了别人家的 Wi-Fi / 走流量）→ 探不到也证明不了什么，
+     *   不去探、不去扫别人家的网段、不改地址，一律标成"不知道"。
      */
     private fun probeAll(ctx: Context, phoneIps: List<String>, changed: MutableSet<Int>) {
         val bindings = BindStore.allBindings(ctx)
         if (bindings.isEmpty()) return
-        val futures = bindings.map { (id, b) ->
+        val phoneBases = phoneIps.mapNotNull { LanProbe.subnetBase(it) }.toSet()
+        val home = ArrayList<Pair<Int, Binding>>()
+        val away = ArrayList<Int>()
+        for ((id, b) in bindings) {
+            if (phoneBases.isNotEmpty() && onHomeLan(ctx, b, phoneBases)) home.add(id to b) else away.add(id)
+        }
+        if (away.isNotEmpty()) changed += BindStore.markAway(ctx, away)
+        if (home.isEmpty()) return
+
+        val futures = home.map { (id, b) ->
             val host = b.host
             val f = probePool.submit<Pair<Int, Boolean>> {
                 Pair(id, host.isNotBlank() && LanProbe.probe(host))
             }
             Triple(id, b, f)
         }
+        val portOk = HashMap<Int, Boolean>()
+        for ((id, _, f) in futures) {
+            portOk[id] = runCatching { f.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()?.second ?: false
+        }
+        // 端口有回应 → 直接算开机；端口全没回应 → 主动刷新 ARP 再判一次（区分"端口被防火墙拦"和"真关机"）
+        // 同一台电脑可能有多个组件（多条绑定），同一轮里 ARP 只刷一次
+        val arpHit = HashMap<String, Boolean>()
         val misses = ArrayList<Pair<Int, Binding>>()
-        for ((id, b, f) in futures) {
-            val ok = runCatching { f.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()?.second ?: false
-            if (ok) {
+        for ((id, b) in home) {
+            val mac = BindStore.macOf(ctx, b.deviceName)
+            val portOkOne = portOk[id] ?: false
+            val alive = b.host.isNotBlank() &&
+                (portOkOne || arpHit.getOrPut(b.host) { LanProbe.freshArpAlive(b.host, mac) })
+            if (alive) {
                 changed += BindStore.applyLan(ctx, id, true)
             } else {
+                Log.i(TAG, "probe miss ${b.label} host=${b.host} port=$portOkOne mac=$mac")
                 misses.add(id to b)
             }
         }
@@ -298,6 +337,20 @@ class ProbeService : Service() {
             val resolved = HostResolver.resolve(ctx, id, phoneIps, allowScan = true, exclude = b.host)
             changed += BindStore.applyLan(ctx, id, resolved != null)
         }
+    }
+
+    /**
+     * 这台电脑的已知地址是否落在手机当前 Wi-Fi 的网段里。
+     * 不在同一网段 = 手机连的是别人家的 Wi-Fi / 根本不在家里局域网。
+     */
+    private fun onHomeLan(ctx: Context, b: Binding, phoneBases: Set<String>): Boolean {
+        val hosts = ArrayList<String>()
+        if (LanProbe.isIpv4(b.host)) hosts.add(b.host)
+        BindStore.getProfile(ctx, b.deviceName)?.host?.takeIf { LanProbe.isIpv4(it) }?.let { hosts.add(it) }
+        if (b.certCn.isNotBlank()) {
+            BindStore.lanHosts(ctx).filter { it.value.equals(b.certCn, ignoreCase = true) }.keys.forEach { hosts.add(it) }
+        }
+        return hosts.any { LanProbe.subnetBase(it) in phoneBases }
     }
 
     private fun isWifi(network: Network): Boolean {
